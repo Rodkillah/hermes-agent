@@ -27,6 +27,21 @@ def _wait(path, children, seconds=10):
         time.sleep(.01)
 
 
+def _read_json_when_complete(path, seconds=10):
+    """Wait for a subprocess result file to contain its complete JSON payload.
+
+    ``Path.write_text`` creates the file before writing its contents, so existence
+    alone is not a publication barrier on a contended Pi filesystem.
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            return json.loads(path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            time.sleep(.01)
+    raise AssertionError(f"subprocess result was not complete: {path}")
+
+
 RECOVERY = r'''
 import json, sys, time
 from contextlib import contextmanager
@@ -199,7 +214,10 @@ def test_native_recovery_allows_distinct_adopters_and_prune(ledger, capsys):
             time.sleep(.01)
         for ident in ids:
             path = ledger / (ident + ".json")
-            observations.append(json.loads(path.read_text()) if path.exists() else {"status": "blocked"})
+            observations.append(
+                _read_json_when_complete(path, seconds=1)
+                if path.exists() else {"status": "blocked"}
+            )
     finally:
         (ledger / "adopt.go").touch()
         (ledger / "probe.release").touch()
@@ -315,7 +333,7 @@ def test_native_finish_sort_does_not_hold_writer_lock(ledger, capsys):
         while not path.exists() and time.monotonic() < deadline:
             time.sleep(.01)
         if path.exists():
-            result = json.loads(path.read_text())
+            result = _read_json_when_complete(path, seconds=1)
     finally:
         (ledger / "adopt.go").touch()
         (ledger / "sort.release").touch()
