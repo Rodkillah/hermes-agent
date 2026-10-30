@@ -398,8 +398,8 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
                handoff_started_at=NULL, delivery_outcome=? WHERE id=?""",
             ('completed' if success else 'failed', now, None if success else (str(error) if error else 'unknown failure'),
              delivery_outcome, execution_id))
-        _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
+    _prune_terminal_executions()
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     record_cron_finish(record, delivery_outcome)
     return record
@@ -612,7 +612,7 @@ def give_up_execution(execution_id: str, *, reason: str) -> bool:
         if cur.rowcount != 1:
             return False
         record = _fetch(conn, str(execution_id))
-        _prune_unlocked(conn)
+    _prune_terminal_executions()
     _emit_execution_state(record)
     return True
 
