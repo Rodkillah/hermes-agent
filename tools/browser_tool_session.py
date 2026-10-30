@@ -253,6 +253,12 @@ def _popen_agent_browser(argv: list[str], env: dict[str, str], socket_dir: str, 
             _si = subprocess.STARTUPINFO()
             _si.dwFlags |= subprocess.STARTF_USESTDHANDLES
             _popen_extra = {"creationflags": windows_hide_flags(), "close_fds": True, "startupinfo": _si}
+        else:
+            # The daemon's socket / pid file and Chromium's DevToolsActivePort are created under the umask this
+            # child inherits, and browser_daemon_identity / running_instance_cdp_port refuse any that is group-
+            # or world-writable. A user-private-group host umask (0o002: Debian, Raspberry Pi OS) left every
+            # Hermes-launched browser unverifiable on its next command.
+            _popen_extra = {"umask": 0o022}
         return subprocess.Popen(argv, stdout=fds[0], stderr=fds[1], stdin=stdin, env=env, **_popen_extra)
     finally:
         for fd in fds:
@@ -379,6 +385,16 @@ def _create_session_for_key(task_id: str, force_local: bool) -> dict[str, Any]:
 _STALE_ENDPOINT_RETRIES = 2
 
 
+class _BrowserCleanupPending(RuntimeError):
+    """The resource record survives teardown but must never be used for actions."""
+
+
+def _reusable_session(info: dict[str, Any]) -> dict[str, Any]:
+    if info.get('_cleanup_pending'):
+        raise _BrowserCleanupPending('Browser cleanup is unconfirmed; resources retained, command not executed')
+    return info
+
+
 def _get_session_info(task_id: Optional[str] = None) -> dict[str, Any]:
     """Get or create session info for a session key (thread-safe); also starts the
     inactivity thread and touches activity. A ``::local`` key forces local Chromium
@@ -392,15 +408,32 @@ def _get_session_info(task_id: Optional[str] = None) -> dict[str, Any]:
     with _bt._cleanup_lock:
         existing_session = _bt._active_sessions.get(task_id)
 
+    if (existing_session is not None and existing_session.get('_cleanup_pending')
+            and not human_holds_shared_browser(existing_session)
+            and _lifecycle._known_daemon_exited(existing_session)):
+        # Exit may finish after release or timeout handling returned. Complete
+        # the requested cleanup, never repeat the user's preceding action.
+        if existing_session.get('_client_replacement_pending'):
+            directory = os.path.join(_bt._socket_safe_tmpdir(),
+                                     f"agent-browser-{existing_session['session_name']}")
+            _discard_timed_out_browser_session(task_id, existing_session, directory)
+        else:
+            _lifecycle._release_session_resources(task_id, existing_session)
+        with _bt._cleanup_lock:
+            existing_session = _bt._active_sessions.get(task_id)
+
     def _replacement_after_teardown() -> Optional[dict[str, Any]]:
         # Teardown removes the activity entry; re-touch so the reaper tracks the
         # replacement. Another thread may already have re-created it — reuse that.
         _lifecycle._update_session_activity(task_id)
         with _bt._cleanup_lock:
             replacement = _bt._active_sessions.get(task_id)
-        return replacement if replacement is not None and replacement is not existing_session else None
+        if replacement is existing_session:
+            raise _BrowserCleanupPending('Browser teardown retained the old session; command not executed')
+        return _reusable_session(replacement) if replacement is not None else None
 
     if existing_session is not None:
+        _reusable_session(existing_session)
         # Suspect recycle: a command timeout marked this session; the expensive recycle
         # lives here at next use, not on the timeout path (mark must stay cheap).
         if not _bt._browser_session_backend(task_id).ensure_healthy():
@@ -424,7 +457,7 @@ def _get_session_info(task_id: Optional[str] = None) -> dict[str, Any]:
         session_info = _create_session_for_key(task_id, force_local)
         with _bt._cleanup_lock:
             if task_id in _bt._active_sessions:  # created concurrently during the network call — don't leak ours
-                return _bt._active_sessions[task_id]
+                return _reusable_session(_bt._active_sessions[task_id])
             # This profile published a new live endpoint while ours was being created: it may have
             # resolved the old one after /browser connect's second reap. Never publish it (a concurrent
             # caller would be handed a browser being closed); close it by object and build again.
@@ -463,13 +496,28 @@ def _close_unpublished_session(task_id: str, session_info: dict[str, Any]) -> No
 
 
 def _discard_timed_out_browser_session(task_id: str, session_info: dict[str, Any], task_socket_dir: str) -> None:
-    """Drop a stuck client generation without losing cloud cleanup state."""
+    """Replace a poisoned client only after its daemon's cleanup is confirmed."""
+    if human_holds_shared_browser(session_info):
+        return
+    _lifecycle._remember_daemon_identity(session_info)
     with _bt._cleanup_lock:
         if _bt._active_sessions.get(task_id) is not session_info:
             return
+        if session_info.get('_cleanup_pending') and not session_info.get('_client_replacement_pending'):
+            return  # a full teardown request must not become a client renewal
+        session_info['_cleanup_pending'] = True
+        session_info['_client_replacement_pending'] = True
         _cdp._stop_cdp_supervisor(task_id)
+        session_name = str(session_info.get("session_name") or "")
+        if os.path.exists(task_socket_dir):
+            if not session_name or not _lifecycle._daemon_cleanup_confirmed(session_info, task_socket_dir, session_name):
+                return
+            shutil.rmtree(task_socket_dir, ignore_errors=True)
         if session_info.get("bb_session_id") or session_info.get("cdp_url"):
             replacement = dict(session_info)
+            replacement.pop('_cleanup_pending', None)
+            replacement.pop('_client_replacement_pending', None)
+            replacement.pop('_daemon_identity', None)
             replacement["session_name"] = f"h_{uuid.uuid4().hex[:10]}"
             replacement.pop("_first_nav", None)
             _bt._active_sessions[task_id] = replacement
@@ -480,25 +528,6 @@ def _discard_timed_out_browser_session(task_id: str, session_info: dict[str, Any
         bare_task_id = _bt._bare_task_id_for_session_key(task_id)
         if _bt._last_active_session_key.get(bare_task_id) == task_id:
             _bt._last_active_session_key.pop(bare_task_id, None)
-
-    session_name = str(session_info.get("session_name") or "")
-    if session_name and os.path.isfile(os.path.join(task_socket_dir, f"{session_name}.pid")):
-        daemon_pid = _read_browser_daemon_pid(task_socket_dir, session_name)
-        if daemon_pid is None:  # corrupt pid file
-            _bt.logger.debug("Could not kill timed-out browser daemon for %s", session_name)
-            return
-        if not _lifecycle._verify_reapable_browser_daemon(daemon_pid, task_socket_dir, session_name):
-            return
-        try:
-            # Tree-kill: terminating only the daemon PID leaks the Chromium tree.
-            # See #68139.
-            from agent import deadline as _deadline
-
-            _deadline.kill_process_tree(daemon_pid)
-        except (ProcessLookupError, PermissionError, OSError):
-            _bt.logger.debug("Could not kill timed-out browser daemon for %s", session_name)
-            return
-    shutil.rmtree(task_socket_dir, ignore_errors=True)
 
 
 def _read_browser_daemon_pid(task_socket_dir: str, session_name: str) -> Optional[int]:
@@ -581,11 +610,10 @@ def _recycle_local_session(task_id: str, session_info: dict[str, Any], task_sock
                            "recycled at next use", task_id, reason)
         return
 
-    _bt.logger.warning("browser daemon for %s is wedged or dead (%s); tree-killing and evicting the session",
+    _bt.logger.warning("browser daemon for %s is wedged or dead (%s); attempting verified teardown",
                        task_id, reason)
     _discard_timed_out_browser_session(task_id, session_info, task_socket_dir)
-    # The poisoned entry is gone either way; the flag must not poison a session
-    # created later under the same key.
+    # A retained entry has _cleanup_pending; it cannot be handed out as healthy.
     _bt._suspect_browser_sessions.pop(task_id, None)
 
 
@@ -892,6 +920,9 @@ def _dispatch_browser_command(
     timeout: int, _engine_override: Optional[str],
 ) -> tuple[str, dict[str, Any]]:
     """Build the agent-browser argv for ``session_info`` and run it once → ``(engine, result)``."""
+    if session_info.get('_cleanup_pending'):
+        return "auto", {"success": False, "code": "browser_cleanup_pending",
+                        "error": "Browser cleanup is unconfirmed; command not executed"}
     # Cleanup stops the supervisor before closing the backend; keep it stopped.
     if command != "close" and session_info.get("cdp_url"):
         _cdp._ensure_cdp_supervisor(task_id)
@@ -906,7 +937,11 @@ def _dispatch_browser_command(
     if session_info.get("cdp_url"):
         backend_args += ["--cdp", session_info["cdp_url"]]
     else:
-        if (bd_port := _bot_desktop_attach_port(session_info)) is not None:
+        try:
+            bd_port = _bot_desktop_attach_port(session_info)
+        except RuntimeError as exc:
+            return engine, {"success": False, "code": "browser_ownership_unverified", "error": str(exc)}
+        if bd_port is not None:
             # A Chromium already runs on the Bot Desktop's shared profile (the human clicked the dock's
             # Browser first): a launch would be forwarded into it by Chromium's singleton and die without
             # a DevTools endpoint, so the session's daemon attaches to the port it advertises instead.
@@ -927,6 +962,8 @@ def _dispatch_browser_command(
     except Exception as e:
         _bt.logger.warning("browser '%s' exception: %s", command, e, exc_info=True)
         result = {"success": False, "error": str(e)}
+    if command != 'close':
+        _lifecycle._remember_daemon_identity(session_info)
     return engine, result
 
 
@@ -952,6 +989,8 @@ def _run_browser_command(
     for attempt in range(2):
         try:
             session_info = _get_session_info(task_id)
+        except _BrowserCleanupPending as e:
+            return {"success": False, "code": "browser_cleanup_pending", "error": str(e)}
         except Exception as e:
             _bt.logger.warning("Failed to create browser session for task=%s: %s", task_id, e)
             return {"success": False, "error": f"Failed to create browser session: {e!s}"}

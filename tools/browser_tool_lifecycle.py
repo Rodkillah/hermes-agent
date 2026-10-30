@@ -69,9 +69,7 @@ def _stop_all_lightpanda() -> None:
 
 
 def _emergency_cleanup_all_sessions():
-    """atexit: close this process's sessions, then sweep orphans left by crashed
-    hermes processes — every clean exit reaps accumulated orphans, not only
-    processes that used the browser tool."""
+    """atexit: close this process's sessions; orphan discovery is janitor-only."""
     try:
         if _bt._cleanup_done:
             return
@@ -100,9 +98,8 @@ def _emergency_cleanup_all_sessions():
                 _bt._recording_sessions.clear()
     # Lightpanda servers we spawned that fell out of ``_active_sessions``.
     _best_effort("Lightpanda cleanup on exit", _stop_all_lightpanda)
-    # Safe even if we never used the browser — owner_pid liveness protects daemons
-    # owned by other live hermes processes.
-    _best_effort("Orphan reap on exit", _reap_orphaned_browser_sessions)
+    # Orphan discovery belongs to the browser janitor, never an unrelated
+    # process that merely imported the tool and is now exiting.
 
 
 @contextlib.contextmanager
@@ -136,6 +133,8 @@ def _session_owner_scope(task_id: str):
 def _forget_session_tracking(task_id: str, *, activity: bool = True, session: bool = False) -> None:
     """Drop the janitor's bookkeeping (and optionally the session entry) for ``task_id``."""
     with _bt._cleanup_lock:
+        if not session and (_bt._active_sessions.get(task_id) or {}).get('_cleanup_pending'):
+            return  # retain the owner scope and activity of an unfinished teardown
         if session:
             _bt._active_sessions.pop(task_id, None)
         if activity:
@@ -210,21 +209,13 @@ def _write_owner_pid(socket_dir: str, session_name: str) -> None:
         _bt.logger.debug("Could not write owner_pid file for %s: %s", session_name, exc)
 
 
-def _argv_token_is_path(token: str, path: str) -> bool:
-    """True when ``token`` (or its ``--flag=VALUE`` value) names exactly ``path``."""
-    want = os.path.normpath(path).lower()
-    candidate = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
-    return bool(candidate) and os.path.normpath(candidate).lower() == want
-
-
 def _verify_reapable_browser_daemon(daemon_pid: int, socket_dir: str,
                                     session_name: str) -> bool:
     """Confirm a live PID is genuinely *this* session's agent-browser daemon (fail-closed).
 
     The ``.pid`` file sits in a world-writable temp dir: a planted or recycled PID
     would turn the tree-kill into an arbitrary-process DoS. Both must pass:
-    (1) identity — ``agent-browser`` in name/cmdline; (2) binding — the socket dir in
-    the cmdline or ``AGENT_BROWSER_SOCKET_DIR`` in its environ (the real spoof defense).
+    (1) identity; (2) same-user daemon bound to the exact private session socket.
     """
     def refuse(reason: str, *args) -> bool:
         _bt.logger.warning("Refusing to reap browser daemon PID %d (session %s): " + reason,
@@ -238,27 +229,15 @@ def _verify_reapable_browser_daemon(daemon_pid: int, socket_dir: str,
 
     try:
         proc = psutil.Process(daemon_pid)
-        name = (proc.name() or "").lower()
-        argv = list(proc.cmdline() or [])
-        cmdline = " ".join(argv).lower()
     except psutil.NoSuchProcess:
         return False  # vanished between the liveness check and now
     except (psutil.AccessDenied, OSError) as exc:
         return refuse("could not read process identity (%s)", exc)
 
-    if "agent-browser" not in name and "agent-browser" not in cmdline:
-        return refuse("not an agent-browser process (name=%r)", name)
-
-    # Binding must be the FULL socket-dir path as an argv token (bare or `--flag=path`),
-    # never a substring: the dir basename is predictable (`agent-browser-<session>`), so a
-    # recycled PID running e.g. `grep agent-browser-h_x ...` would pass a basename check.
-    bound = any(_argv_token_is_path(tok, socket_dir) for tok in argv)
-    if not bound:
-        try:
-            env_dir = (proc.environ() or {}).get("AGENT_BROWSER_SOCKET_DIR", "")
-            bound = bool(env_dir) and os.path.normpath(env_dir) == os.path.normpath(socket_dir)
-        except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
-            bound = False  # environ() can be denied even same-user; cmdline already failed — fail closed
+    # A PID file or argv token alone cannot prove ownership of the control socket.
+    from tools.browser_daemon_identity import bound_session
+    binding = bound_session(proc)
+    bound = binding == (session_name, os.path.normpath(socket_dir))
     if not bound:
         return refuse("not bound to session socket dir %s (possible recycled PID or planted pid file)", socket_dir)
     return True
@@ -304,43 +283,39 @@ def _owner_pid_alive(socket_dir: str, session_name: str) -> tuple[Optional[int],
     return owner_pid, _pid_exists(owner_pid)
 
 
-def _terminate_verified_daemon(daemon_pid: int, session_name: str, log) -> bool:
-    """Tree-kill ``daemon_pid`` if it has a start-time fingerprint (so a PID swapped
-    between check and kill is refused); False (logged via ``log``) when no fingerprint.
-    Raises on OS errors."""
+def _terminate_verified_daemon(daemon_pid: int, session_name: str, log, socket_dir: str) -> bool:
+    """Verify identity/start time, tree-kill, and confirm death before unlinking.
+
+    False for unverified identity, PID reuse or a survivor; raises on OS errors.
+    """
     from gateway.status import get_process_start_time
     from tools.process_registry import ProcessRegistry
     daemon_start = get_process_start_time(daemon_pid)
-    if daemon_start is None:
-        log("Refusing to reap browser daemon PID %d (session %s): no start-time fingerprint available",
+    if (daemon_start is None
+            or not _verify_reapable_browser_daemon(daemon_pid, socket_dir, session_name)
+            or get_process_start_time(daemon_pid) != daemon_start):
+        log("Refusing to reap browser daemon PID %d (session %s): ownership/start-time unverified",
             daemon_pid, session_name)
         return False
     ProcessRegistry._terminate_host_pid(daemon_pid, daemon_start)
-    return True
+    # The registry may refuse a recycled PID or leave a survivor. A kill
+    # request is not evidence that unlinking its control socket is safe.
+    return not _pid_exists(daemon_pid)
 
 
 def _reap_socket_dir(socket_dir: str, session_name: str, tracked_names: set) -> bool:
     """Reap one ``agent-browser-<session>`` dir if orphaned; True when a daemon was killed.
 
-    A live ``owner_pid`` means another hermes process owns it — leave it UNLESS untracked
-    here and idle past ``BROWSER_ORPHAN_GRACE_SECONDS`` (owner-alive alone made leaked
-    daemons immortal); no owner_pid (legacy) falls back to this process's tracking. A
+    A live or unknown ``owner_pid`` is preserved: another process's active
+    table is not ours to infer from idle age. A
     pidless dir is only stale after the grace period (deleting it immediately races the
     creator's first stdout open). The PID is identity-verified before any tree-kill.
     """
     owner_pid, owner_alive = _owner_pid_alive(socket_dir, session_name)
     if owner_alive is True:
-        if session_name in tracked_names:
-            return False
-        idle_s = _socket_dir_idle_seconds(socket_dir)
-        if idle_s is None or idle_s < _bt.BROWSER_ORPHAN_GRACE_SECONDS:
-            return False  # unknown age or within grace — fail safe
-        _bt.logger.warning(
-            "Browser session %s has a live owner (PID %s) but is untracked "
-            "and idle for %ds (grace %ds) — treating as leaked and reaping",
-            session_name, owner_pid, int(idle_s),
-            _bt.BROWSER_ORPHAN_GRACE_SECONDS)
-    elif owner_alive is None and session_name in tracked_names:
+        # Another process's active table is not ours to judge by idle age.
+        return False
+    elif owner_alive is None:
         return False
 
     pid_file = os.path.join(socket_dir, f"{session_name}.pid")
@@ -363,12 +338,12 @@ def _reap_socket_dir(socket_dir: str, session_name: str, tracked_names: set) -> 
     # Tree-kill so Chromium children (renderer, GPU, ...) go too.
     reaped = False
     try:
-        if not _terminate_verified_daemon(daemon_pid, session_name, _bt.logger.warning):
+        if not _terminate_verified_daemon(daemon_pid, session_name, _bt.logger.warning, socket_dir):
             return False
         _bt.logger.info("Reaped orphaned browser daemon PID %d (session %s)", daemon_pid, session_name)
         reaped = True
     except (ProcessLookupError, PermissionError, OSError):
-        pass
+        return False
     shutil.rmtree(socket_dir, ignore_errors=True)
     return reaped
 
@@ -610,6 +585,8 @@ def _drop_last_active_binding(task_id: str) -> None:
     """Drop stale last-active ownership after cleaning ``task_id``: a bare task always, a
     sidecar only if it was still the recorded owner (a later click must not resurrect a
     cleaned sidecar while a primary-session binding is preserved)."""
+    if (_bt._active_sessions.get(task_id) or {}).get('_cleanup_pending'):
+        return
     bare_task_id = _bt._bare_task_id_for_session_key(task_id)
     if bare_task_id == task_id or _bt._last_active_session_key.get(bare_task_id) == task_id:
         _bt._last_active_session_key.pop(bare_task_id, None)
@@ -633,17 +610,14 @@ def cleanup_browser(task_id: Optional[str] = None) -> None:
 
 def _kill_verified_daemon(socket_dir: str, session_name: str) -> bool:
     """Tree-kill the daemon in ``<socket_dir>/<session>.pid`` if verifiably ours; True when
-    a kill was issued. Never raises."""
+    its death was confirmed. Never raises."""
     pid_file = os.path.join(socket_dir, f"{session_name}.pid")
     if not os.path.isfile(pid_file):
         return False
     try:
         daemon_pid = int(Path(pid_file).read_text(encoding="utf-8-sig").strip())
-        if not _verify_reapable_browser_daemon(daemon_pid, socket_dir, session_name):
-            _bt.logger.debug("Skipped daemon kill for %s: pid %s failed identity verification", session_name, daemon_pid)
-            return False
         if not _terminate_verified_daemon(daemon_pid, session_name, lambda *_a: _bt.logger.debug(
-                "Skipped daemon kill for %s: no start-time fingerprint for pid %s", session_name, daemon_pid)):
+                "Skipped daemon kill for %s: ownership/start-time unverified for pid %s", session_name, daemon_pid), socket_dir):
             return False
         _bt.logger.debug("Killed daemon pid %s for %s", daemon_pid, session_name)
         return True
@@ -652,17 +626,59 @@ def _kill_verified_daemon(socket_dir: str, session_name: str) -> bool:
         return False
 
 
+def _remember_daemon_identity(session_info: dict[str, Any]) -> None:
+    from tools.browser_daemon_identity import capture
+    if session_info.get('_daemon_identity') is not None:
+        return  # never replace an observed generation with a reused PID/socket
+    name = session_info.get('session_name', '')
+    if name:
+        directory = os.path.join(_bt._socket_safe_tmpdir(), f'agent-browser-{name}')
+        proof = capture(directory, name)
+        if proof is not None:
+            session_info['_daemon_identity'] = proof
+
+
+def _known_daemon_exited(session_info: dict[str, Any]) -> bool:
+    from tools.browser_daemon_identity import exited
+    name = session_info.get('session_name', '')
+    directory = os.path.join(_bt._socket_safe_tmpdir(), f'agent-browser-{name}')
+    return exited(session_info.get('_daemon_identity'), directory, name)
+
+
+def _daemon_cleanup_confirmed(session_info: dict[str, Any], socket_dir: str, session_name: str) -> bool:
+    from tools.browser_daemon_identity import capture
+    if _known_daemon_exited(session_info):
+        return True
+    proof = session_info.get('_daemon_identity')
+    if proof is not None and capture(socket_dir, session_name) != proof:
+        return False
+    if not _kill_verified_daemon(socket_dir, session_name):
+        return False
+    return proof is None or _known_daemon_exited(session_info)
+
+
 def _release_session_resources(task_id: str, session_info: dict[str, Any]) -> None:
-    """Untrack ``task_id``, close its cloud provider session, kill its daemon — the
-    unconditional tail of a teardown, and the whole of the janitor's force-reap path.
+    """Kill its daemon, close its cloud provider session, then untrack ``task_id`` — the
+    tail of a teardown, and the whole of the janitor's force-reap path. A human
+    lease defers release. An unconfirmed kill retains a blocked resource record.
 
     The unconditional tail of ``_cleanup_single_browser_session``; also the whole of the janitor's
     force-reap path (#100738), which skips the polite agent-browser/Camofox ``close`` that kept failing but
     must still release the cloud session and the local Chromium.
     """
-    _forget_session_tracking(task_id, session=True)
+    if _session.human_holds_shared_browser(session_info):
+        return
+    session_info.pop('_client_replacement_pending', None)  # explicit release supersedes renewal
+    _remember_daemon_identity(session_info)
+    session_info['_cleanup_pending'] = True
+    session_name = session_info.get("session_name", "")
+    if session_name:
+        socket_dir = os.path.join(_bt._socket_safe_tmpdir(), f"agent-browser-{session_name}")
+        if os.path.exists(socket_dir):
+            if not _daemon_cleanup_confirmed(session_info, socket_dir, session_name):
+                return
+            shutil.rmtree(socket_dir, ignore_errors=True)
     _release_session_backend(task_id, session_info)
-
 
 def _release_session_backend(task_id: str, session_info: dict[str, Any]) -> None:
     """Close ``session_info``'s cloud provider session and kill its daemon, by object: no shared
@@ -676,12 +692,7 @@ def _release_session_backend(task_id: str, session_info: dict[str, Any]) -> None
             except Exception as e:  # health: allow BLE001 -- teardown boundary moved unchanged from _release_session_resources; a provider error must never abort the daemon kill below
                 _bt.logger.warning("Could not close cloud browser session: %s", e)
 
-    session_name = session_info.get("session_name", "")
-    if session_name:
-        socket_dir = os.path.join(_bt._socket_safe_tmpdir(), f"agent-browser-{session_name}")
-        if os.path.exists(socket_dir):
-            _kill_verified_daemon(socket_dir, session_name)
-            shutil.rmtree(socket_dir, ignore_errors=True)
+    _forget_session_tracking(task_id, session=True)
 
 
 def _force_reap_browser_session(task_id: str) -> None:
@@ -692,7 +703,6 @@ def _force_reap_browser_session(task_id: str) -> None:
     _cdp._stop_cdp_supervisor(task_id)
     with _bt._cleanup_lock:
         session_info = _bt._active_sessions.get(task_id)
-        _bt._session_last_activity.pop(task_id, None)
         _bt._recording_sessions.discard(task_id)
     if session_info:
         _release_session_resources(task_id, session_info)
@@ -723,6 +733,10 @@ def _cleanup_single_browser_session(task_id: str) -> None:
         _bt.logger.debug("No active session found for task_id: %s", task_id)
         return
 
+    if _session.human_holds_shared_browser(session_info):
+        return
+    _remember_daemon_identity(session_info)
+
     _bt.logger.debug("Found session for task %s: bb_session_id=%s", task_id, session_info.get("bb_session_id", "unknown"))
     _bt._maybe_stop_recording(task_id)  # saves the file before close
 
@@ -734,6 +748,8 @@ def _cleanup_single_browser_session(task_id: str) -> None:
             stop_lightpanda(session_info.get("session_name", ""))
         except Exception as e:
             _bt.logger.warning("lightpanda stop failed for task %s: %s", task_id, e)
+    elif _known_daemon_exited(session_info):
+        _bt.logger.debug("Skipping close for confirmed exited daemon %s", task_id)
     elif _session_has_expired(session_info):
         _bt.logger.debug("Skipping agent-browser close for expired session %s", task_id)
     else:
@@ -744,7 +760,7 @@ def _cleanup_single_browser_session(task_id: str) -> None:
             _bt.logger.warning("agent-browser close failed for task %s: %s", task_id, e)
 
     _release_session_resources(task_id, session_info)
-    _bt.logger.debug("Removed task %s from active sessions", task_id)
+    _bt.logger.debug("Finished browser release attempt for task %s", task_id)
 
 
 def cleanup_profile_browsers(home_key: str) -> None:

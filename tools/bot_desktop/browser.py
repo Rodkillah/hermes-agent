@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import stat
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -125,41 +126,94 @@ def running_instance_cdp_port(user_data_dir: str, *, exclude_session: Optional[s
     close the browser as a config change and then attach to the port that just died with it.
     """
     try:
-        with open(os.path.join(user_data_dir, "DevToolsActivePort"), encoding="utf-8-sig") as fh:
-            port_line = fh.readline().strip()
         target = os.readlink(os.path.join(user_data_dir, "SingletonLock"))
-    except OSError:
+    except FileNotFoundError:
         return None
-    _host, _, pid_text = target.rpartition("-")
-    if not (port_line.isdigit() and pid_text.isdigit()) or not _pid_alive(int(pid_text)):
+    except OSError as exc:
+        raise RuntimeError("Cannot verify shared browser ownership; preserving instance") from exc
+    host, _, pid_text = target.rpartition("-")
+    if host != socket.gethostname() or not pid_text.isdigit():
+        raise RuntimeError("Unverified shared browser lock; refusing launch or attach")
+    if not _pid_alive(int(pid_text)):
         return None
-    if exclude_session and _launched_by_session(int(pid_text)) == exclude_session:
+    provenance = _shared_browser_owner(int(pid_text), user_data_dir)
+    if provenance is None:
+        raise RuntimeError("Unverified shared browser owner; refusing launch or attach")
+    owner, started = provenance
+    if exclude_session and owner == exclude_session:
+        # The daemon retains its own CDP transport even when Chrome's
+        # portfile disappeared. Never switch it to attach mode mid-session.
         return None
+    try:
+        portfile = os.path.join(user_data_dir, "DevToolsActivePort")
+        fd = os.open(portfile, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, encoding="utf-8-sig") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise RuntimeError("Untrusted shared browser portfile; preserving instance")
+            port_line = fh.readline().strip()
+    except OSError as exc:
+        raise RuntimeError("Live shared browser has no DevTools port; preserving instance") from exc
+    if not port_line.isdigit() or not 0 < int(port_line) < 65536:
+        raise RuntimeError("Invalid shared browser DevTools port; preserving instance")
     port = int(port_line)
+    if not _owns_cdp_listener(int(pid_text), port, started):
+        raise RuntimeError("Shared browser does not own the DevTools listener; preserving instance")
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             pass
-    except OSError:
-        return None
+    except OSError as exc:
+        raise RuntimeError("Shared browser DevTools port is unavailable; preserving instance") from exc
     return port
 
 
-def _launched_by_session(chromium_pid: int) -> Optional[str]:
-    """``AGENT_BROWSER_SESSION`` of the agent-browser daemon that spawned ``chromium_pid``, or ``None``
-    for a human-started (dock) instance. Chromium itself gets a scrubbed environment, so the daemon's
-    ``/proc/<ppid>/environ`` is the marker (Linux-only, same user)."""
+def _owns_cdp_listener(pid: int, port: int, expected_start: float) -> bool:
+    """A stale/substituted portfile must not attach us to another process."""
+    import psutil
     try:
-        with open(f"/proc/{chromium_pid}/status", encoding="utf-8") as fh:
-            ppid = next((int(line.split()[1]) for line in fh if line.startswith("PPid:")), 0)
-        with open(f"/proc/{ppid}/environ", "rb") as fh:
-            raw = fh.read()
-    except (OSError, ValueError):
+        proc = psutil.Process(pid)
+        if proc.create_time() != expected_start:
+            return False
+        owns = any(c.status == "LISTEN" and c.laddr == ("127.0.0.1", port)
+                   for c in proc.net_connections(kind="tcp"))
+        return owns and proc.is_running() and proc.create_time() == expected_start
+    except (psutil.Error, OSError, ValueError):
+        return False
+
+
+def _shared_browser_owner(chromium_pid: int, user_data_dir: str) -> Optional[tuple[str, float]]:
+    """(Native session or dock, start time) on this exact profile; None means unknown."""
+    import psutil
+    from tools.browser_daemon_identity import bound_session
+    try:
+        child = psutil.Process(chromium_pid)
+        started = child.create_time()
+        exe = executable()
+        if (not hasattr(os, "getuid") or not exe or child.uids().real != os.getuid()
+                or child.exe() != os.path.realpath(exe)):
+            return None
+        argv = child.cmdline()
+        # Check the complete profile argument, never a path substring (another
+        # served profile's browser must not be adopted).
+        profiles = [a.split("=", 1)[1] for a in argv if a.startswith("--user-data-dir=")]
+        if profiles != [user_data_dir] or "--remote-debugging-port=0" not in argv:
+            return None
+        parent = child.parent()
+        if parent is None or parent.create_time() > started:
+            return None
+        binding = bound_session(parent)
+        if not child.is_running() or child.create_time() != started:
+            return None
+        if binding:
+            return binding[0], started
+        # A failed daemon proof is NOT proof of a human. The dock has its own
+        # exact argv contract, unlike agent-browser's automation launch flags.
+        for bypass in (False, True):
+            if argv == dock_argv(exe, user_data_dir, sandbox_bypass=bypass):
+                return "dock", started
         return None
-    for item in raw.split(b"\0"):
-        key, sep, value = item.partition(b"=")
-        if sep and key == b"AGENT_BROWSER_SESSION":
-            return value.decode("utf-8", "replace") or None
-    return None
+    except (psutil.Error, OSError, ValueError):
+        return None
 
 
 def _pid_alive(pid: int) -> bool:
