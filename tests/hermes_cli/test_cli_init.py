@@ -11,36 +11,24 @@ from agent.i18n import t
 
 
 
-def test_plugin_toolset_is_not_reported_unknown(monkeypatch):
+@pytest.mark.parametrize("selected", [["a2a"], ["bogus"]])
+def test_toolset_validation_is_deferred_to_gateway(monkeypatch, selected):
     import cli as cli_mod
     import hermes_cli.plugins as plugins_mod
 
-    monkeypatch.setattr(cli_mod, "validate_toolset", lambda _name: False)
-    monkeypatch.setattr(plugins_mod, "get_plugin_toolset_keys_nowait", lambda: {"a2a"})
+    def unexpected_local_discovery(*_args, **_kwargs):
+        raise AssertionError("the thin CLI must not discover or validate gateway plugin toolsets")
+
+    monkeypatch.setattr(cli_mod, "validate_toolset", unexpected_local_discovery)
+    monkeypatch.setattr(plugins_mod, "get_plugin_toolset_keys_nowait", unexpected_local_discovery)
 
     from hermes_cli.cli_init_mixin import CLIInitMixin
     messages = []
     cli = SimpleNamespace(_console_print=messages.append)
     monkeypatch.setattr(cli_mod, "CLI_CONFIG", {"agent": {}, "mcp_servers": {}})
-    CLIInitMixin._init_toolsets(cli, ["a2a"])
-    assert cli.enabled_toolsets == ["a2a"]
+    CLIInitMixin._init_toolsets(cli, selected)
+    assert cli.enabled_toolsets == selected
     assert messages == []
-
-
-def test_unknown_toolset_is_still_reported(monkeypatch):
-    import cli as cli_mod
-    import hermes_cli.plugins as plugins_mod
-
-    monkeypatch.setattr(cli_mod, "validate_toolset", lambda _name: False)
-    monkeypatch.setattr(plugins_mod, "get_plugin_toolset_keys_nowait", lambda: {"a2a"})
-
-    from hermes_cli.cli_init_mixin import CLIInitMixin
-    messages = []
-    cli = SimpleNamespace(_console_print=messages.append)
-    monkeypatch.setattr(cli_mod, "CLI_CONFIG", {"agent": {}, "mcp_servers": {}})
-    CLIInitMixin._init_toolsets(cli, ["bogus"])
-    assert len(messages) == 1
-    assert "bogus" in messages[0]
 
 
 def _make_cli(env_overrides=None, config_overrides=None, **kwargs):

@@ -834,6 +834,10 @@ class TestUpdateCheckEndpoint:
     @pytest.mark.parametrize("version", [None, "", "1.2.3"])
     @pytest.mark.parametrize("held", [True, False], ids=["held", "rollback"])
     def test_release_message_names_only_a_known_version(self, monkeypatch, version, held):
+        monkeypatch.setattr(
+            "hermes_cli.update_release_policy.release_policy_active",
+            lambda *a, **k: False,
+        )
         monkeypatch.setattr(_cfg_mod, "detect_install_method", lambda *a, **k: "git")
         monkeypatch.setattr("hermes_cli.source_check.check_for_updates", lambda **kw: {
             "behind": 0 if held else -1, "held": "downgrade" if held else None,

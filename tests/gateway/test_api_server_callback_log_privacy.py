@@ -10,8 +10,8 @@ from aiohttp import web
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms import api_server
-from gateway.platforms.bluebubbles import BlueBubblesAdapter
 from gateway.platforms.shared_ingress import bind_listener
+from plugins.platforms.bluebubbles.adapter import BlueBubblesAdapter
 
 
 @pytest.mark.asyncio
