@@ -28,11 +28,15 @@ def test_scoped_redaction_policy_warning_does_not_reenter_config(tmp_path, monke
     logger = logging.getLogger("hermes_cli.config")
     logger.addHandler(handler)
     monkeypatch.setattr(logger, "level", logging.WARNING)
-    monkeypatch.setattr(redact, "_REDACT_ENABLED_BY_HOME", {})
+    monkeypatch.setattr(redact, "_ENV_POLICY_BY_HOME", {})
+    monkeypatch.setattr(redact, "_CONFIG_POLICY_BY_HOME", {})
     monkeypatch.setattr(secret_scope, "_MULTIPLEX_ACTIVE", True)
     home_token = set_hermes_home_override(str(home))
     secret_token = secret_scope.set_secret_scope({}, profile_home=str(home))
     try:
+        # Upstream records the policy at routing setup; that config read logs through the
+        # redacting formatter, which must not resolve the policy again (one warning, no recursion).
+        redact.resolve_profile_policy(str(home))
         assert redact._redact_enabled() is enabled
         assert sink.getvalue().count("SYNTHETIC_UNSET_TOKEN is not set") == 1
         assert get_active_config_parse_failure() is None
