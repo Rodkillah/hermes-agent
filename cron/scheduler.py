@@ -2052,21 +2052,6 @@ def _run_agent_with_watchdog(
     return result
 
 
-def _verification_delivery_content(result):
-    final_response = result.get("final_response", "") or ""
-    delivery = result.get("verification_delivery")
-    if (result.get("completed") is True and not result.get("failed")
-            and not result.get("interrupted") and not result.get("partial")
-            and not result.get("response_transformed")
-            and isinstance(delivery, dict)
-            and delivery.get("source") == "verify_on_stop/ad_hoc/v1"
-            and delivery.get("receipt") == final_response
-            and final_response.strip() in ("AD_HOC_PASS", "[AD_HOC_PASS]")
-            and isinstance(delivery.get("content"), str) and delivery["content"].strip()):
-        return delivery["content"]
-    return None
-
-
 def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgent) -> str:
     """Deliverable final response from a ``run_conversation`` result. Raises RuntimeError on
     `failed=True`/`completed=False`: the error text may sit in `final_response` and would otherwise
@@ -2088,9 +2073,6 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
             job_name)
 
     final_response = result.get("final_response", "") or ""
-    delivery_content = _verification_delivery_content(result)
-    if delivery_content is not None:
-        final_response = delivery_content
     # Repair model-mangled computer_use media paths before delivery (fail-open, as in gateway).
     if final_response:
         from gateway.media_repair import repair_explicit_computer_use_media_paths
@@ -2644,8 +2626,6 @@ def run_job(
                             prompt_stamp=f"{_PROMPT_FRAME}{len(framed_prompt)}\n")
             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
         )
-        if _verification_delivery_content(result) is not None:
-            output = f"## Verification receipt (local audit)\n\n{result['final_response']}\n\n" + output
         logger.info("Job '%s' completed successfully", job_name)
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
         return True, output, final_response, None
@@ -2836,7 +2816,10 @@ def run_one_job(
     external_owner = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER") == execution_id
     if not external_owner:
         try:
-            handed_off = _launch_external_cron_worker(job, extra_prompt=extra_prompt)
+            # Iron Rod : extra_prompt (cron run --prompt) suit le worker externe ;
+            # signature amont inchangée quand il est absent.
+            handed_off = (_launch_external_cron_worker(job, extra_prompt=extra_prompt)
+                          if extra_prompt is not None else _launch_external_cron_worker(job))
         except Exception as handoff_error:
             # Arbitrary waiter errors must not claim dispatch failure or resend
             # a worker's notice. A recovered unknown execution is different:

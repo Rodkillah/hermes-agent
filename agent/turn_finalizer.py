@@ -689,13 +689,6 @@ def finalize_turn(
         and (api_call_count < agent.max_iterations or str(_turn_exit_reason).startswith("text_response("))
     )
 
-    # Capture synthetic provenance before transcript cleanup removes the nudge.
-    from agent.verification_delivery import verification_delivery
-    _verification_delivery = (
-        verification_delivery(agent, final_response, messages)
-        if completed and not failed and not interrupted else None
-    )
-
     _rollback_interrupted_preflight_display(agent, interrupted)
 
     from hermes_cli.observability.shared_metrics_harness import finish_turn
@@ -790,13 +783,7 @@ def finalize_turn(
     if isinstance(final_response, str):
         final_response = _sanitize_surrogates(final_response)
 
-    # Hooks may add an alert or replace the reply. Never override their output.
-    if _verification_delivery and (
-        _response_transformed or _verification_delivery["receipt"] != final_response
-    ):
-        _verification_delivery = None
     result = {
-        "verification_delivery": _verification_delivery,
         "final_response": final_response,
         "last_reasoning": _last_turn_reasoning(messages),
         "messages": messages,
