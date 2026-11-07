@@ -236,7 +236,7 @@ def _default_task_id(arg: Any) -> Optional[str]:
         val = str(arg).strip()
         if val:
             return val
-    if _is_delegated_child_context() or not _is_dispatcher_owned_worker():
+    if _is_delegated_child_context():
         return None
     if not _is_dispatcher_owned_worker():
         # A cron job fired in-process from a worker must never inherit the
