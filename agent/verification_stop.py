@@ -168,7 +168,6 @@ def _status_detail(status: dict[str, Any]) -> str:
 
 def build_verify_on_stop_nudge(
     *, session_id: str | None, changed_paths: Iterable[str], attempts: int=0, max_attempts: int=2,
-    platform: str | None = None,
 ) -> str | None:
     """Return a synthetic follow-up when edited code lacks fresh verification."""
     # Prose-only turns (markdown, skills, README, LICENSE, ...) have nothing to verify.
@@ -230,19 +229,6 @@ def build_verify_on_stop_nudge(
             "summarize it explicitly as ad-hoc verification rather than suite "
             "green."
         )
-        if platform == "cron" and attempts == 0:
-            command_instruction = (
-                "No canonical test/lint/build command was detected. Create a focused "
-                f"temporary verification script under `{temp_dir}` using an OS-safe "
-                "`tempfile` path with a `hermes-verify-` filename prefix, run it "
-                "against the changed behavior, and clean it up when possible. "
-                "Only after fresh passing ad_hoc evidence is recorded for every "
-                "changed workspace, and there is no new useful information, "
-                "new business finding or blocker, reply exactly AD_HOC_PASS "
-                "with no other text. This is an ad-hoc receipt, not suite green. "
-                "Otherwise report the useful findings, errors or concrete blockers; "
-                "do not use the receipt marker."
-            )
 
     return (
         "[System: You edited code in this turn, but the workspace does not have "

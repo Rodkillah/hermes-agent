@@ -44,7 +44,6 @@ def _verify_on_stop_nudge(agent) -> Optional[str]:
                 session_id=getattr(agent, "session_id", None),
                 changed_paths=getattr(agent, "_turn_file_mutation_paths", set()),
                 attempts=getattr(agent, "_verification_stop_nudges", 0),
-                platform=getattr(agent, "platform", None),
             )
     except Exception:
         logger.debug("verification stop-loop check failed", exc_info=True)

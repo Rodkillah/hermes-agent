@@ -98,32 +98,6 @@ def _check_kanban_mode() -> bool:
 
 
 @no_cache_check_fn
-def _check_kanban_creator_mode() -> bool:
-    """Surface de CREATION de taches (kanban_create, kanban_link).
-
-    Iron Rod, 2026-08-15, reporte le 2026-09-11 : la creation de taches est
-    reservee aux profils dont la config porte ``kanban.can_create: true``
-    (defaut True pour ne rien casser ailleurs). Les experts (colbert, julien,
-    ruth) analysent et PROPOSENT ; Amber seule cree. Le lifecycle des cartes
-    qui leur sont assignees (show, comment, heartbeat, block, complete) reste
-    ouvert : il passe par ``_check_kanban_mode``, pas par ici.
-
-    FAIL-CLOSED : si la configuration ne peut pas etre lue, la creation est
-    REFUSEE. Une erreur de chargement ne doit jamais ouvrir la surface de
-    creation.
-    """
-    if not _check_kanban_mode():
-        return False
-    try:
-        cfg = load_config()
-    except Exception:
-        logger.warning(
-            "kanban.can_create: configuration illisible, creation refusee (fail-closed)")
-        return False
-    return bool((cfg.get("kanban") or {}).get("can_create", True))
-
-
-@no_cache_check_fn
 def _check_kanban_orchestrator_mode() -> bool:
     """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers."""
     return _visible(to_env_worker=False)
@@ -211,23 +185,6 @@ def _reject_delegated_child_mutation(tool_name: str) -> None:
             f"{tool_name} refused: delegate_task child agents are not Kanban run owners. "
             "Return findings to the parent agent; the dispatcher worker or an explicitly "
             "configured Kanban orchestrator must perform board mutations.")
-
-
-def _reject_uncreatable_profile(tool_name: str) -> None:
-    """Refuse la CREATION de taches aux profils sans ``kanban.can_create``.
-
-    Second verrou, indispensable : ``registry.dispatch()`` appelle le handler
-    SANS reevaluer le ``check_fn``, et le registre met les resultats de
-    ``check_fn`` en cache. Un ``check_fn`` seul n est donc qu indicatif : il
-    masque l outil dans le schema, il ne l interdit pas.
-    """
-    if _check_kanban_creator_mode():
-        return
-    raise _Reject(
-        f"{tool_name} refused: this profile is not allowed to create Kanban "
-        "tasks (kanban.can_create is false, or the configuration could not be "
-        "read and the guard fails closed). Experts analyse and propose; task "
-        "creation is reserved to the orchestrator profile.")
 
 
 def _default_task_id(arg: Any) -> Optional[str]:
@@ -1155,7 +1112,6 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
     _reject_delegated_child_mutation("kanban_create")
-    _reject_uncreatable_profile("kanban_create")
     title = _require_text(args, "title")
     assignee = args.get("assignee")
     _check(assignee, "assignee is required — name the profile that should execute this "
@@ -1338,7 +1294,6 @@ def _handle_link(args: dict, **kw) -> str:
     children → ValueError). A worker linking its OWN running card proves ownership
     with its run id so the dependency-block handoff still works."""
     _reject_delegated_child_mutation("kanban_link")
-    _reject_uncreatable_profile("kanban_link")
     parent_id = args.get("parent_id")
     child_id = args.get("child_id")
     _check(parent_id and child_id, "both parent_id and child_id are required")
@@ -1386,7 +1341,6 @@ def _handle_resolve_block_loop(args: dict, **kw) -> str:
 # kanban_list / kanban_unblock route the board and are hidden from task workers.
 _ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock", "kanban_resolve_block_loop"})
 # Iron Rod: experts analyse and propose, the orchestrator profile creates.
-_CREATOR_TOOLS = frozenset({"kanban_create", "kanban_link"})
 _TOOLS = (
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
@@ -1410,8 +1364,6 @@ _TOOLS = (
 for _name, _sch, _handler, _emoji in _TOOLS:
     if _name in _ORCHESTRATOR_TOOLS:
         _gate = _check_kanban_orchestrator_mode
-    elif _name in _CREATOR_TOOLS:
-        _gate = _check_kanban_creator_mode
     else:
         _gate = _check_kanban_mode
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
