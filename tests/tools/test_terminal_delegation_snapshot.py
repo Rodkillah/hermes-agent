@@ -178,8 +178,8 @@ def test_native_delegation_timeout_parent_cli_and_child_guard(monkeypatch, tmp_p
     probes = []
     parent = SimpleNamespace(session_id="fixture-parent", _current_task_id=None,
                              _active_children=[child], _active_children_lock=threading.Lock())
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 5)
-    monkeypatch.setattr(delegate_tool, "_get_worktree_isolation", lambda: False)
+    monkeypatch.setattr("tools.delegate_tool_child_run._get_child_timeout", lambda: 5)
+    monkeypatch.setattr("tools.delegate_tool_child_run._get_worktree_isolation", lambda: False)
     # Hold the fake LLM on an event, but use native timeout/ContextVar machinery.
     def child_turn(**kwargs):
         probes.append(cli("stats"))
