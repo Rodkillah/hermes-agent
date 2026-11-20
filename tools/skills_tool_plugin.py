@@ -5,6 +5,7 @@ file-serving helpers shared with the local-skill path. Helpers tests patch on th
 import json
 import logging
 from contextlib import suppress
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -22,8 +23,15 @@ _SUPPORT_DIRS = ("references", "templates", "assets", "scripts")
 _SKILL_FILE_EXTS = {".md", ".py", ".yaml", ".yml", ".json", ".tex", ".sh"}
 
 
+def _json_default(value: Any) -> str:
+    """Encode YAML dates (including datetime subclasses), not arbitrary objects."""
+    if isinstance(value, date):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def _json(payload: dict) -> str:
-    return json.dumps(payload, ensure_ascii=False)
+    return json.dumps(payload, ensure_ascii=False, default=_json_default)
 
 
 def _fail(error: str, **extra) -> str:
