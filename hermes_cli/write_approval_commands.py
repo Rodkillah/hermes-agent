@@ -78,15 +78,25 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
     for rec in targets:
-        ok, msg, result = _apply_one(subsystem, rec, memory_store)
-        if ok:
-            wa.discard_pending(subsystem, rec["id"])
-            applied += 1
-            overwritten.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "replaced"))
-            patched.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "patched"))
-            removed.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "removed"))
-        else:
-            failed.append(f"{rec['id']}: {msg}")
+        # Hold the same cross-process lock as stage_write. If a newer revision won first,
+        # the reviewed id is already archived and must not be applied from this stale snapshot.
+        with wa.pending_lock(subsystem):
+            current = wa.get_pending(subsystem, rec["id"])
+            if not current:
+                failed.append(f"{rec['id']}: pending revision is stale or no longer active")
+                continue
+            if not wa.reconcile_superseded_predecessors(subsystem, current):
+                failed.append(f"{rec['id']}: supersession cleanup is incomplete; retry after persistence recovers")
+                continue
+            ok, msg, result = _apply_one(subsystem, current, memory_store)
+            if ok:
+                wa.discard_pending(subsystem, current["id"])
+                applied += 1
+                overwritten.extend(f"  {current['id']}: {text}" for text in _changed_entries(result, "replaced"))
+                patched.extend(f"  {current['id']}: {text}" for text in _changed_entries(result, "patched"))
+                removed.extend(f"  {current['id']}: {text}" for text in _changed_entries(result, "removed"))
+            else:
+                failed.append(f"{current['id']}: {msg}")
 
     out = [f"Approved {applied} {subsystem} write(s)."]
     if overwritten:
@@ -146,10 +156,11 @@ def _reject(subsystem: str, rest: list[str]) -> str:
     if not rest:
         return _usage(subsystem)
     target = rest[0]
+    reject = wa.reject_pending if subsystem == wa.SKILLS else wa.discard_pending
     if target.lower() == "all":
-        n = sum(1 for rec in wa.list_pending(subsystem) if wa.discard_pending(subsystem, rec["id"]))
+        n = sum(1 for rec in wa.list_pending(subsystem) if reject(subsystem, rec["id"]))
         return f"Rejected {n} pending {subsystem} write(s)."
-    if wa.discard_pending(subsystem, target):
+    if reject(subsystem, target):
         return f"Rejected pending {subsystem} write '{target}'."
     return f"No pending {subsystem} write with id '{target}'."
 

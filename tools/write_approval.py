@@ -21,7 +21,7 @@ import os
 import re
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -74,21 +74,194 @@ def _pending_files(subsystem: str) -> list:
     return list(d.glob("*.json")) if d.exists() else []
 
 
-def stage_write(subsystem: str, payload: dict[str, Any], *, summary: str, origin: str) -> dict[str, Any]:
-    """Persist a pending write and return its record (``id`` + metadata). ``payload`` is the exact
-    kwargs to replay the write on approval; ``origin`` is ``foreground`` or ``background_review``.
-    Best-effort: on disk failure it logs and still returns a record — the write is lost, which is
-    the safe failure for an approval gate (nothing silently committed)."""
-    pid = uuid.uuid4().hex[:8]
-    record = {
-        "id": pid, "subsystem": subsystem, "action": payload.get("action", ""),
-        "summary": (summary or "").strip(), "origin": origin or "foreground",
-        "created_at": time.time(), "payload": payload,
-    }
+def _read_record(path: Path) -> Optional[dict[str, Any]]:
+    """Read one store record without deciding whether it is still active."""
+    with suppress(Exception):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _published_successor(subsystem: str, record: dict[str, Any]) -> Optional[str]:
+    """Return the published successor recorded for ``record``, if any.
+
+    Supersession is prepared before publication.  Its archive becomes an
+    authoritative tombstone only when the referenced successor is present.
+    """
+    if subsystem != SKILLS or not record.get("id"):
+        return None
+    archive = (get_hermes_home() / "pending" / "superseded" / subsystem
+               / f"{record['id']}.json")
+    archived = _read_record(archive)
+    successor_id = archived.get("superseded_by") if archived else None
+    if not isinstance(successor_id, str) or not successor_id:
+        return None
+    if archived and archived.get("supersession_state") == "committed":
+        return successor_id
+    successor = _read_record(_pending_path(subsystem, successor_id))
+    if successor and _record_subject(successor) == _record_subject(record):
+        return successor_id
+    return None
+
+
+def reconcile_published_supersessions(subsystem: str) -> bool:
+    """Finish durable supersessions whose successor was already published.
+
+    The caller holds ``pending_lock``.  This recovery runs before a later stage
+    can retire the published successor: otherwise a prepared predecessor could
+    become active again when its successor disappears from the pending queue.
+    A prepared record whose successor was never published remains untouched and
+    reviewable.
+    """
+    if subsystem != SKILLS:
+        return True
     try:
-        atomic_json_write(_pending_path(subsystem, pid), record)
-    except Exception as e:  # pragma: no cover - disk failure path
+        for path in _pending_files(subsystem):
+            record = _read_record(path)
+            if not record or not record.get("id"):
+                continue
+            archive = (get_hermes_home() / "pending" / "superseded" / subsystem
+                       / f"{record['id']}.json")
+            archived = _read_record(archive)
+            if not archived:
+                continue
+            successor_id = archived.get("superseded_by")
+            committed = archived.get("supersession_state") == "committed"
+            successor = (_read_record(_pending_path(subsystem, successor_id))
+                         if isinstance(successor_id, str) and successor_id else None)
+            published = bool(successor and _record_subject(successor) == _record_subject(record))
+            if not committed and not published:
+                continue
+            if not committed:
+                archived["supersession_state"] = "committed"
+                atomic_json_write(archive, archived)
+            path.unlink()
+    except Exception as e:
+        logger.error("Failed to reconcile published %s supersessions: %s", subsystem, e,
+                     exc_info=True)
+        return False
+    return True
+
+
+def reconcile_superseded_predecessors(subsystem: str, current: dict[str, Any]) -> bool:
+    """Retire published predecessors before ``current`` may leave the queue.
+
+    The caller holds ``pending_lock``. Prepared archives become committed only
+    after their successor exists; committed tombstones remain authoritative.
+    """
+    if subsystem != SKILLS:
+        return True
+    subject = _record_subject(current)
+    if not subject:
+        return True
+    predecessors = []
+    for path in _pending_files(subsystem):
+        record = _read_record(path)
+        if not record or record.get("id") == current.get("id") or _record_subject(record) != subject:
+            continue
+        archive = (get_hermes_home() / "pending" / "superseded" / subsystem
+                   / f"{record.get('id')}.json")
+        archived = _read_record(archive)
+        successor_id = archived.get("superseded_by") if archived else None
+        successor_exists = isinstance(successor_id, str) and bool(
+            _read_record(_pending_path(subsystem, successor_id)))
+        if not archived or (archived.get("supersession_state") != "committed" and not successor_exists):
+            return False
+        predecessors.append((path, archive, archived))
+    try:
+        for path, archive, archived in predecessors:
+            if archived.get("supersession_state") != "committed":
+                archived["supersession_state"] = "committed"
+                atomic_json_write(archive, archived)
+            path.unlink()
+    except Exception as e:
+        logger.error("Failed to reconcile superseded %s predecessors: %s", subsystem, e,
+                     exc_info=True)
+        return False
+    return True
+
+
+def _skill_subject(payload: dict[str, Any]) -> str:
+    """Stable target set for coalescing equivalent proposals without losing sibling files."""
+    operations = payload.get("operations", []) if payload.get("action") == "batch" else [payload]
+    targets = set()
+    for operation in operations:
+        if not isinstance(operation, dict):
+            continue
+        name = operation.get("name", "").strip()
+        if not name:
+            continue
+        action = operation.get("action", "")
+        target = operation.get("file_path", "") or ("*" if action == "delete" else "SKILL.md")
+        targets.add(f"{name}:{target}")
+    return "skills:" + ",".join(sorted(targets)) if targets else ""
+
+
+def _record_subject(record: dict[str, Any]) -> str:
+    return record.get("subject_key", "") or _skill_subject(record.get("payload", {}))
+
+
+@contextmanager
+def pending_lock(subsystem: str):
+    """Serialize stage/review transitions for one subsystem across processes."""
+    from tools.skill_usage import skill_file_lock
+    lock_path = _pending_path(subsystem, "").parent / ".write-approval.lock"
+    with skill_file_lock(lock_path):
+        yield
+
+
+def stage_write(subsystem: str, payload: dict[str, Any], *, summary: str, origin: str) -> dict[str, Any]:
+    """Persist a pending write and return its record (``id`` + metadata).
+
+    A skill subject is stable, but every revision gets an immutable approval id. Older active
+    revisions are archived before the new one is published, so an approval can never silently
+    switch to content that was staged after the human reviewed it. Memory proposals retain their
+    independent-record behavior.
+    """
+    now = time.time()
+    subject = _skill_subject(payload) if subsystem == SKILLS else ""
+    try:
+        with pending_lock(subsystem):
+            if not reconcile_published_supersessions(subsystem):
+                raise OSError("published supersession cleanup is incomplete")
+            matches = [r for r in list_pending(subsystem)
+                       if subject and _record_subject(r) == subject]
+            previous_revision = max((int(r.get("revision", 1)) for r in matches), default=0)
+            pid = uuid.uuid4().hex[:8]
+            record = {
+                "id": pid, "subsystem": subsystem, "action": payload.get("action", ""),
+                "summary": (summary or "").strip(), "origin": origin or "foreground",
+                "created_at": now,
+                "updated_at": now,
+                "revision": previous_revision + 1 if subject else 1,
+                "payload": payload,
+            }
+            if subject:
+                record["subject_key"] = subject
+            # Archive first, publish the new immutable id second, then retire active predecessors.
+            # A failure before publication leaves every previous proposal reviewable.
+            for previous in matches:
+                previous = dict(previous)
+                previous["superseded_at"] = now
+                previous["superseded_by"] = pid
+                previous["supersession_state"] = "prepared"
+                archived = (get_hermes_home() / "pending" / "superseded" / subsystem
+                            / f"{previous['id']}.json")
+                atomic_json_write(archived, previous)
+            atomic_json_write(_pending_path(subsystem, pid), record)
+            for previous in matches:
+                archived = (get_hermes_home() / "pending" / "superseded" / subsystem
+                            / f"{previous['id']}.json")
+                committed = _read_record(archived)
+                if not committed:
+                    raise OSError(f"missing supersession archive for {previous['id']}")
+                committed["supersession_state"] = "committed"
+                atomic_json_write(archived, committed)
+            for previous in matches:
+                _pending_path(subsystem, previous["id"]).unlink()
+    except Exception as e:
         logger.error("Failed to stage pending %s write: %s", subsystem, e, exc_info=True)
+        raise RuntimeError(f"Could not persist pending {subsystem} write") from e
     return record
 
 
@@ -97,9 +270,11 @@ def list_pending(subsystem: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for p in _pending_files(subsystem):
         try:
-            record = json.loads(p.read_text(encoding="utf-8-sig"))
+            record = _read_record(p)
             if not isinstance(record, dict):
                 raise ValueError(f"expected a JSON object, got {type(record).__name__}")
+            if _published_successor(subsystem, record):
+                continue
             records.append(record)
         except Exception:
             logger.warning("Skipping unreadable pending record: %s", p)
@@ -112,11 +287,10 @@ def get_pending(subsystem: str, pending_id: str) -> Optional[dict[str, Any]]:
     path = _pending_path(subsystem, pending_id)
     if not path.exists():
         return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else None
-    except Exception:
+    data = _read_record(path)
+    if not data or _published_successor(subsystem, data):
         return None
+    return data
 
 
 def discard_pending(subsystem: str, pending_id: str) -> bool:
@@ -131,8 +305,33 @@ def discard_pending(subsystem: str, pending_id: str) -> bool:
     return False
 
 
+def reject_pending(subsystem: str, pending_id: str) -> bool:
+    """Move a rejection out of the active queue while retaining a durable audit record."""
+    path = _pending_path(subsystem, pending_id)
+    if not path.exists():
+        return False
+    try:
+        from tools.skill_usage import skill_file_lock
+        with skill_file_lock(path.parent / ".write-approval.lock"):
+            record = get_pending(subsystem, pending_id)
+            if not record:
+                return False
+            if not reconcile_superseded_predecessors(subsystem, record):
+                return False
+            record["rejected_at"] = time.time()
+            rejected = get_hermes_home() / "pending" / "rejected" / subsystem / f"{pending_id}.json"
+            atomic_json_write(rejected, record)
+            path.unlink()
+        return True
+    except Exception as e:  # pragma: no cover
+        logger.error("Failed to reject pending %s/%s: %s", subsystem, pending_id, e)
+        return False
+
+
 def pending_count(subsystem: str) -> int:
     """Cheap count of pending records (for notification badges)."""
+    if subsystem == SKILLS:
+        return len(list_pending(subsystem))
     d = _pending_path(subsystem, "").parent
     if not d.exists():
         return 0
@@ -328,7 +527,11 @@ def skill_pending_diff(
     target_label = "SKILL.md" if action == "edit" else (payload.get("file_path") or "SKILL.md")
     current = _staged_base(name, target_label, staged)
 
-    if action == "patch":
+    if action == "patch" and payload.get("content") is not None:
+        # Some callers represent a complete rewrite as a patch. Its full candidate
+        # must win over empty old/new_string fields or /skills diff lies with no change.
+        new = payload.get("content") or ""
+    elif action == "patch":
         old_s, new_s = payload.get("old_string") or "", payload.get("new_string") or ""
         if not current:
             new = f"(patch {old_s!r} → {new_s!r})"

@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import shutil
+import threading
 
 import pytest
 
@@ -43,6 +44,256 @@ def test_list_pending_skips_non_dict_record(hermes_home):
     records = wa.list_pending("memory")
     assert len(records) == 1 and records[0]["payload"]["content"] == "ok"
     assert wa.get_pending("memory", "bad") is None
+
+
+def test_skill_rework_gets_immutable_id_and_reject_is_archived(hermes_home):
+    from tools import write_approval as wa
+
+    first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v1"},
+                           summary="first", origin="background_review")
+    second = wa.stage_write("skills", {"action": "patch", "name": "demo", "content": "v2"},
+                            summary="rework", origin="foreground")
+
+    assert second["id"] != first["id"]
+    assert second["revision"] == 2
+    assert second["subject_key"] == "skills:demo:SKILL.md"
+    assert wa.pending_count("skills") == 1
+    assert wa.get_pending("skills", first["id"]) is None
+    superseded = wa.get_hermes_home() / "pending" / "superseded" / "skills" / f"{first['id']}.json"
+    archived_first = json.loads(superseded.read_text(encoding="utf-8"))
+    assert archived_first["superseded_by"] == second["id"]
+    current = wa.get_pending("skills", second["id"])
+    assert current is not None
+    assert current["payload"]["content"] == "v2"
+
+    assert wa.reject_pending("skills", second["id"]) is True
+    assert wa.get_pending("skills", second["id"]) is None
+    rejected = wa.get_hermes_home() / "pending" / "rejected" / "skills" / f"{second['id']}.json"
+    archived = json.loads(rejected.read_text(encoding="utf-8"))
+    assert archived["subject_key"] == "skills:demo:SKILL.md"
+    assert archived["rejected_at"] >= archived["updated_at"]
+
+
+def test_preexisting_skill_duplicates_collapse_to_newest_id(hermes_home):
+    from tools import write_approval as wa
+
+    pending = wa._pending_path("skills", "").parent
+    pending.mkdir(parents=True)
+    for pending_id, created, content in (("older", 1, "v1"), ("newer", 2, "v2")):
+        record = {
+            "id": pending_id, "subsystem": "skills", "action": "edit",
+            "summary": content, "origin": "background_review", "created_at": created,
+            "payload": {"action": "edit", "name": "demo", "content": content},
+        }
+        (pending / f"{pending_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    staged = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v3"},
+                            summary="final", origin="foreground")
+
+    assert staged["id"] not in {"older", "newer"}
+    assert staged["revision"] == 2
+    assert [record["id"] for record in wa.list_pending("skills")] == [staged["id"]]
+    superseded = wa.get_hermes_home() / "pending" / "superseded" / "skills" / "older.json"
+    archived = json.loads(superseded.read_text(encoding="utf-8"))
+    assert archived["superseded_by"] == staged["id"]
+    newer_archive = wa.get_hermes_home() / "pending" / "superseded" / "skills" / "newer.json"
+    assert json.loads(newer_archive.read_text(encoding="utf-8"))["superseded_by"] == staged["id"]
+
+
+def test_stale_skill_approval_cannot_apply_new_revision(hermes_home):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+
+    skill_dir = wa.get_hermes_home() / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("original", encoding="utf-8")
+    first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "reviewed"},
+                           summary="reviewed", origin="foreground")
+    second = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "unreviewed"},
+                            summary="unreviewed", origin="foreground")
+
+    stale = handle_pending_subcommand(wa.SKILLS, ["approve", first["id"]])
+    assert stale is not None
+    assert "No pending skills write" in stale
+    assert (skill_dir / "SKILL.md").read_text(encoding="utf-8") == "original"
+    current = wa.get_pending("skills", second["id"])
+    assert current is not None
+    assert current["payload"]["content"] == "unreviewed"
+
+
+def test_stage_write_reports_persistence_failure_without_fake_pending_id(hermes_home, monkeypatch):
+    from tools import write_approval as wa
+
+    real_write = wa.atomic_json_write
+    def fail_active(path, data):
+        if path.parent == wa._pending_path("skills", "").parent:
+            raise OSError("disk unavailable")
+        return real_write(path, data)
+    monkeypatch.setattr(wa, "atomic_json_write", fail_active)
+
+    with pytest.raises(RuntimeError, match="Could not persist pending skills write"):
+        wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v1"},
+                       summary="must fail", origin="foreground")
+    assert wa.pending_count("skills") == 0
+
+
+def test_supersession_is_recoverable_on_both_sides_of_publication(hermes_home, monkeypatch):
+    """A prepared archive is inert until publication; after publication it is a tombstone."""
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+
+    first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v1"},
+                           summary="first", origin="foreground")
+    real_write = wa.atomic_json_write
+
+    def fail_successor_publication(path, data):
+        if path.parent == wa._pending_path("skills", "").parent and data.get("id") != first["id"]:
+            raise OSError("injected publication failure")
+        return real_write(path, data)
+
+    monkeypatch.setattr(wa, "atomic_json_write", fail_successor_publication)
+    with pytest.raises(RuntimeError, match="Could not persist pending skills write"):
+        wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v2"},
+                       summary="publication fails", origin="foreground")
+    assert wa.get_pending("skills", first["id"]) is not None
+    assert [record["id"] for record in wa.list_pending("skills")] == [first["id"]]
+
+    monkeypatch.setattr(wa, "atomic_json_write", real_write)
+    old_path = wa._pending_path("skills", first["id"])
+    real_unlink = type(old_path).unlink
+
+    def fail_predecessor_retirement(path, *args, **kwargs):
+        if path == old_path:
+            raise OSError("injected retirement failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(old_path), "unlink", fail_predecessor_retirement)
+    with pytest.raises(RuntimeError, match="Could not persist pending skills write"):
+        wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v3"},
+                       summary="retirement fails", origin="foreground")
+
+    archive = wa.get_hermes_home() / "pending" / "superseded" / "skills" / f"{first['id']}.json"
+    successor_id = json.loads(archive.read_text(encoding="utf-8"))["superseded_by"]
+    assert old_path.exists()
+    assert wa.get_pending("skills", first["id"]) is None
+    assert [record["id"] for record in wa.list_pending("skills")] == [successor_id]
+    refused = handle_pending_subcommand(wa.SKILLS, ["approve", first["id"]])
+    assert refused is not None and "No pending skills write" in refused
+    assert wa.get_pending("skills", successor_id) is not None
+
+    unresolved = handle_pending_subcommand(wa.SKILLS, ["approve", successor_id])
+    assert unresolved is not None and "Approved 0" in unresolved
+    assert "supersession cleanup is incomplete" in unresolved
+    assert wa.get_pending("skills", successor_id) is not None
+
+    monkeypatch.setattr(type(old_path), "unlink", real_unlink)
+    third = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v4"},
+                           summary="third revision", origin="foreground")
+    assert third["revision"] == 3
+    assert wa.get_pending("skills", first["id"]) is None
+    assert wa.get_pending("skills", successor_id) is None
+    assert wa.reject_pending("skills", third["id"]) is True
+    assert wa.list_pending("skills") == []
+    assert not old_path.exists()
+    assert wa.get_pending("skills", first["id"]) is None
+
+
+def test_interrupted_tombstone_commit_recovers_before_later_stage(hermes_home, monkeypatch):
+    """A later revision must not retire a successor before its predecessor is durable."""
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+
+    skill_dir = wa.get_hermes_home() / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    skill = skill_dir / "SKILL.md"
+    content = lambda version: f"---\nname: demo\ndescription: Offline fixture.\n---\n\n{version}\n"
+    skill.write_text(content("v0"), encoding="utf-8")
+    first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": content("v1")},
+                           summary="v1", origin="foreground")
+    real_write = wa.atomic_json_write
+
+    def fail_commit(path, data):
+        if data.get("supersession_state") == "committed":
+            raise OSError("injected tombstone commit failure")
+        return real_write(path, data)
+
+    monkeypatch.setattr(wa, "atomic_json_write", fail_commit)
+    with pytest.raises(RuntimeError, match="Could not persist pending skills write"):
+        wa.stage_write("skills", {"action": "edit", "name": "demo", "content": content("v2")},
+                       summary="v2", origin="foreground")
+    archive = wa.get_hermes_home() / "pending" / "superseded" / "skills" / f"{first['id']}.json"
+    second_id = json.loads(archive.read_text(encoding="utf-8"))["superseded_by"]
+    assert wa.get_pending("skills", first["id"]) is None
+    assert wa.get_pending("skills", second_id) is not None
+
+    monkeypatch.setattr(wa, "atomic_json_write", real_write)
+    third = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": content("v3")},
+                           summary="v3", origin="foreground")
+    assert [record["id"] for record in wa.list_pending("skills")] == [third["id"]]
+    assert wa.get_pending("skills", first["id"]) is None
+    assert wa.get_pending("skills", second_id) is None
+    approved = handle_pending_subcommand(wa.SKILLS, ["approve", third["id"]])
+    assert approved is not None and "Approved 1" in approved
+    assert skill.read_text(encoding="utf-8") == content("v3")
+
+
+def test_concurrent_approval_and_rework_preserve_new_pending(hermes_home, monkeypatch):
+    from hermes_cli import write_approval_commands as commands
+    from tools import write_approval as wa
+
+    first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "reviewed"},
+                           summary="reviewed", origin="foreground")
+    applying = threading.Event()
+    release = threading.Event()
+    results = {}
+
+    def controlled_apply(subsystem, record, memory_store):
+        applying.set()
+        assert release.wait(timeout=5)
+        return True, "", {}
+
+    monkeypatch.setattr(commands, "_apply_one", controlled_apply)
+    approve_thread = threading.Thread(target=lambda: results.setdefault(
+        "approval", commands.handle_pending_subcommand(wa.SKILLS, ["approve", first["id"]])))
+    approve_thread.start()
+    assert applying.wait(timeout=5)
+
+    stage_thread = threading.Thread(target=lambda: results.setdefault(
+        "staged", wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "rework"},
+                                 summary="rework", origin="foreground")))
+    stage_thread.start()
+    stage_thread.join(timeout=0.1)
+    assert stage_thread.is_alive()  # stage waits for the atomic review transition
+    release.set()
+    approve_thread.join(timeout=5)
+    stage_thread.join(timeout=5)
+
+    assert "Approved 1" in results["approval"]
+    staged = results["staged"]
+    assert staged["id"] != first["id"]
+    current = wa.get_pending("skills", staged["id"])
+    assert current is not None
+    assert current["payload"]["content"] == "rework"
+    assert wa.pending_count("skills") == 1
+
+
+def test_full_rewrite_patch_diff_uses_content(hermes_home, monkeypatch):
+    from tools import write_approval as wa
+
+    skill_dir = wa.get_hermes_home() / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("old\n", encoding="utf-8")
+    monkeypatch.setattr(wa, "_find_skill_path", lambda name: skill_dir)
+    record = {"id": "p1", "payload": {
+        "action": "patch", "name": "demo", "content": "new\n",
+        "old_string": "", "new_string": "",
+    }}
+
+    diff = wa.skill_pending_diff(record)
+    assert "-old" in diff
+    assert "+new" in diff
+    assert "(no textual change)" not in diff
+
 
 def test_normalize_enabled_coerces_values():
     from tools import write_approval as wa
