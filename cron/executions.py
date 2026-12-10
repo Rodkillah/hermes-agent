@@ -79,7 +79,12 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
                         "scheduled_instant", "progress_at"}
     required_indexes = {"idx_executions_job_claimed", "idx_executions_status_claimed",
                         "idx_executions_occurrence"}
-    if required_columns <= columns and required_indexes <= indexes:
+    table = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='executions'").fetchone()
+    # The fast path must also see the widened status CHECK (v1.0.0 'cancelled'/'missed'):
+    # skipping _widen_status_check left 10/12 ledgers refusing every missed-run booking.
+    if (required_columns <= columns and required_indexes <= indexes
+            and table is not None and "'missed'" in (table[0] or "")):
         return
 
     conn.execute(
