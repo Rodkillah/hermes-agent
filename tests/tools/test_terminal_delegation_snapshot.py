@@ -14,7 +14,7 @@ from agent.delegation_context import (
     KANBAN_ENV_KEYS, delegated_child_context, is_delegated_child_context,
 )
 from hermes_cli.kanban_db import kanban_home
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 
 _IDENTITE = ('printf "TASK=%s CHILD=%s SHARED=%s\\n" '
@@ -149,7 +149,7 @@ def test_native_delegation_timeout_parent_cli_and_child_guard(monkeypatch, tmp_p
     """Real delegate timeout + bash + CLI/DB, with no model or live board."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from tests.tools.test_delegate_timeout_cleanup import _SlowUnwindingChild
 
     repo = Path(__file__).resolve().parents[2]
@@ -178,8 +178,8 @@ def test_native_delegation_timeout_parent_cli_and_child_guard(monkeypatch, tmp_p
     probes = []
     parent = SimpleNamespace(session_id="fixture-parent", _current_task_id=None,
                              _active_children=[child], _active_children_lock=threading.Lock())
-    monkeypatch.setattr("tools.delegate_tool_child_run._get_child_timeout", lambda: 5)
-    monkeypatch.setattr("tools.delegate_tool_child_run._get_worktree_isolation", lambda: False)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 5)
+    monkeypatch.setattr("agent.subagents.child_run._get_worktree_isolation", lambda: False)
     # Hold the fake LLM on an event, but use native timeout/ContextVar machinery.
     def child_turn(**kwargs):
         probes.append(cli("stats"))

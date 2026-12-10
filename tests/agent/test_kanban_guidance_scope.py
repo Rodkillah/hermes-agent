@@ -11,12 +11,12 @@ from agent.prompt_builder import KANBAN_GUIDANCE
 def load_guidance(monkeypatch):
     monkeypatch.setattr("hermes_cli.left_core_migration.recover_at_startup", lambda **kw: None)
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
-    monkeypatch.setattr("toolsets.agent_tool_drops", lambda agent: set())
+    monkeypatch.setattr("tools.toolsets.agent_tool_drops", lambda agent: set())
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
 
     def load(names):
         tools = [{"function": {"name": name}} for name in names]
-        monkeypatch.setattr("model_tools.get_tool_definitions", lambda **kw: tools)
+        monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda **kw: tools)
         agent = SimpleNamespace(quiet_mode=True, platform="cli")
         _load_tools(agent, None, None)
         return agent._kanban_worker_guidance

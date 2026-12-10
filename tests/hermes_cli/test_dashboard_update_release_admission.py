@@ -11,6 +11,13 @@ from hermes_cli import update_release_policy as policy
 from hermes_cli.web_routers import actions
 
 
+
+class _EmptyRequest:
+    """v1.0.0: update_hermes reads an optional JSON body (force/escalate)."""
+
+    async def json(self):
+        return {}
+
 @pytest.fixture
 def apply_boundary(tmp_path, monkeypatch):
     root = tmp_path / "source"
@@ -47,7 +54,7 @@ def test_marker_refuses_dashboard_apply_before_spawn(
     managed_probe = Mock(return_value=managed)
     monkeypatch.setattr(actions, "_dashboard_local_update_managed_externally", managed_probe)
 
-    result = asyncio.run(actions.update_hermes())
+    result = asyncio.run(actions.update_hermes(_EmptyRequest()))
 
     assert result == {
         "ok": False, "pid": None, "name": "hermes-update",
@@ -69,7 +76,7 @@ def test_commit_build_still_refuses_dashboard_apply_before_managed_probe(
     managed_probe = Mock(return_value=True)
     monkeypatch.setattr(actions, "_dashboard_local_update_managed_externally", managed_probe)
 
-    result = asyncio.run(actions.update_hermes())
+    result = asyncio.run(actions.update_hermes(_EmptyRequest()))
 
     assert result["ok"] is False and result["pid"] is None
     assert result["message"] == contract.COMMIT_BUILD_UPDATE_MESSAGE
@@ -94,7 +101,7 @@ def test_managed_dashboard_refuses_apply_without_heuristic_probe(
     managed_probe = Mock(return_value=True)
     monkeypatch.setattr(actions, "_dashboard_local_update_managed_externally", managed_probe)
 
-    result = asyncio.run(actions.update_hermes())
+    result = asyncio.run(actions.update_hermes(_EmptyRequest()))
 
     assert result["ok"] is False and result["pid"] is None
     assert result["error"] == "dashboard_update_managed_externally"

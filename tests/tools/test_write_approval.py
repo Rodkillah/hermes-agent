@@ -47,7 +47,7 @@ def test_list_pending_skips_non_dict_record(hermes_home):
 
 
 def test_skill_rework_gets_immutable_id_and_reject_is_archived(hermes_home):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v1"},
                            summary="first", origin="background_review")
@@ -75,7 +75,7 @@ def test_skill_rework_gets_immutable_id_and_reject_is_archived(hermes_home):
 
 
 def test_preexisting_skill_duplicates_collapse_to_newest_id(hermes_home):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     pending = wa._pending_path("skills", "").parent
     pending.mkdir(parents=True)
@@ -102,7 +102,7 @@ def test_preexisting_skill_duplicates_collapse_to_newest_id(hermes_home):
 
 def test_stale_skill_approval_cannot_apply_new_revision(hermes_home):
     from hermes_cli.write_approval_commands import handle_pending_subcommand
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     skill_dir = wa.get_hermes_home() / "skills" / "demo"
     skill_dir.mkdir(parents=True)
@@ -122,7 +122,7 @@ def test_stale_skill_approval_cannot_apply_new_revision(hermes_home):
 
 
 def test_stage_write_reports_persistence_failure_without_fake_pending_id(hermes_home, monkeypatch):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     real_write = wa.atomic_json_write
     def fail_active(path, data):
@@ -140,7 +140,7 @@ def test_stage_write_reports_persistence_failure_without_fake_pending_id(hermes_
 def test_supersession_is_recoverable_on_both_sides_of_publication(hermes_home, monkeypatch):
     """A prepared archive is inert until publication; after publication it is a tombstone."""
     from hermes_cli.write_approval_commands import handle_pending_subcommand
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v1"},
                            summary="first", origin="foreground")
@@ -201,7 +201,7 @@ def test_supersession_is_recoverable_on_both_sides_of_publication(hermes_home, m
 def test_interrupted_tombstone_commit_recovers_before_later_stage(hermes_home, monkeypatch):
     """A later revision must not retire a successor before its predecessor is durable."""
     from hermes_cli.write_approval_commands import handle_pending_subcommand
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     skill_dir = wa.get_hermes_home() / "skills" / "demo"
     skill_dir.mkdir(parents=True)
@@ -239,7 +239,7 @@ def test_interrupted_tombstone_commit_recovers_before_later_stage(hermes_home, m
 
 def test_concurrent_approval_and_rework_preserve_new_pending(hermes_home, monkeypatch):
     from hermes_cli import write_approval_commands as commands
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     first = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "reviewed"},
                            summary="reviewed", origin="foreground")
@@ -278,7 +278,7 @@ def test_concurrent_approval_and_rework_preserve_new_pending(hermes_home, monkey
 
 
 def test_full_rewrite_patch_diff_uses_content(hermes_home, monkeypatch):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     skill_dir = wa.get_hermes_home() / "skills" / "demo"
     skill_dir.mkdir(parents=True)

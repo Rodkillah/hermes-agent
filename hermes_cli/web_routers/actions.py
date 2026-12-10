@@ -324,12 +324,11 @@ async def update_hermes(request: Request):
     from hermes_cli.update_release_policy import release_policy_active
 
     root = _server_path("PROJECT_ROOT")
-    if is_commit_build(root):
-        return _update_refused("commit-build", COMMIT_BUILD_UPDATE_MESSAGE, "")
-
-    # Iron Rod: keep the explicit release-only refusal authoritative. An externally
+    # Iron Rod: keep explicit release/commit-build refusals authoritative (both are
+    # answered, with their receipt, by evaluate_update_admission below). An externally
     # managed dashboard otherwise needs no install-method probes or fake command.
-    if not release_policy_active(root) and _dashboard_local_update_managed_externally():
+    if (not release_policy_active(root) and not is_commit_build(root)
+            and _dashboard_local_update_managed_externally()):
         message = _MANAGED_EXTERNALLY_MESSAGE + " The built-in local updater is disabled here."
         # No runnable command exists here: the outer launcher/image owns updates.
         return _update_refused("dashboard_update_managed_externally", message, "")

@@ -1228,6 +1228,9 @@ async def test_a4_restart_replacement_spawn_does_not_mark_rolling_back_action_ca
         return _SpawnedProc()
 
     monkeypatch.setattr(actions, "_spawn_hermes_action", _fake_spawn)
+    # Iron Rod: this checkout carries .hermes-release-only, which refuses every
+    # dashboard update by design; the A4 contract is about the spawn path.
+    monkeypatch.setattr("hermes_cli.update_release_policy.release_policy_active", lambda *_a, **_k: False)
     spawned = await actions.update_hermes(_FakeReq())
     assert spawned["ok"] is True
 

@@ -5,6 +5,13 @@ import pytest
 from hermes_cli import update_release_policy as policy
 
 
+
+class _EmptyRequest:
+    """v1.0.0: update_hermes reads an optional JSON body (force/escalate)."""
+
+    async def json(self):
+        return {}
+
 @pytest.mark.parametrize("branch", [None, "main", "v2099.1.1"])
 def test_apply_refused_before_snapshot_or_spawn(tmp_path, monkeypatch, branch):
     from hermes_cli import main, web_server, update_cmd
@@ -22,7 +29,7 @@ def test_apply_refused_before_snapshot_or_spawn(tmp_path, monkeypatch, branch):
     with pytest.raises(SystemExit) as exc:
         main.cmd_update(Namespace(check=False, branch=branch, force=True, yes=True))
     assert exc.value.code == 2
-    result = asyncio.run(actions.update_hermes())
+    result = asyncio.run(actions.update_hermes(_EmptyRequest()))
     assert result["ok"] is False and result["pid"] is None
     assert result["error"] == "release_update_managed"
     assert evaluate_update_admission(tmp_path).code == "release-only"
