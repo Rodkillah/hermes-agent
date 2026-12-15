@@ -4,8 +4,9 @@ import { type MutableRefObject, useCallback } from 'react'
 import { getSession, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { translateNow, type Translations } from '@/i18n'
 import { type ChatMessage, finalizeInterruptedMessages, textPart } from '@/lib/chat-messages'
-import { optimisticAttachmentRef } from '@/lib/chat-runtime'
+import { sentAttachmentRefs } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
+import { isMediaAttachmentKind } from '@/lib/media-attachments'
 import { setMutableRef } from '@/lib/mutable-ref'
 import {
   isVoicePlaybackActive,
@@ -25,6 +26,7 @@ import {
 import { queuePausedOnLostTurn, serverOwnsComposerQueue } from '@/store/composer-queue'
 import { $hudMode } from '@/store/hud'
 import { noteSentMessage } from '@/store/ia-first-result'
+import { noteDesktopChatSession } from '@/store/native-notifications'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { consumePendingCredentialWarning, requestDesktopOnboarding } from '@/store/onboarding'
 import { trackPendingSubmission } from '@/store/pending-submissions'
@@ -39,6 +41,7 @@ import {
   setMessages,
   touchSessionActivity
 } from '@/store/session'
+import { isSessionNotFoundError } from '@/store/session-gone-latch'
 import { recordSessionSubmitScope } from '@/store/session-live-source'
 import { profileScopeForSessionOwner } from '@/store/session-request-router'
 import { $sessionStates, $sessionTiles } from '@/store/session-states'
@@ -63,13 +66,13 @@ import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRunti
 import { captureSubmissionDestination, destinationAfterCreate, sameAuthorityPublishedOwner } from './submission-destination'
 import {
   acquireSubmitInFlight,
+  agentOnlyTextParam,
   type GatewayRequest,
   inlineErrorMessage,
   isAdmittedSubmissionConflict,
   isForwardedReceipt,
   isProviderSetupError,
   isSessionBusyError,
-  isSessionNotFoundError,
   isTargetSessionBusy,
   isVoiceStoppedReceipt,
   ownershipErrorSurface,
@@ -77,6 +80,7 @@ import {
   releaseSubmitInFlight,
   SessionRecoveryAborted,
   type SubmitTextOptions,
+  submitWithAgentNoteFallback,
   withSessionBusyRetry,
   withSessionNotFoundResume
 } from './utils'
@@ -348,6 +352,17 @@ function isPreAdmissionRefusal(error: unknown): boolean {
   return code === 4094 || (code === 4000 && typeof message === 'string' && /submission_id/.test(message))
 }
 
+function noteAcceptedPromptSubmit(receiptSessionId: string): void {
+  noteDesktopChatSession(receiptSessionId)
+  const sentFrom = $sessionTiles.get().find(tile => tile.runtimeId === receiptSessionId)
+  noteSentMessage(sentFrom?.workspaceMode ?? 'sessions')
+}
+
+/** The first large-paste preview among the attachments (titler input only). */
+function firstTitlePreview(attachments: ComposerAttachment[]): string | undefined {
+  return attachments.find(a => typeof a.titlePreview === 'string' && a.titlePreview.trim())?.titlePreview
+}
+
 export function useSubmitPrompt(deps: SubmitPromptDeps) {
   const {
     activeSessionIdRef,
@@ -380,9 +395,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         Boolean(a)
       )
 
-      const titlePreview = attachments.find(
-        a => typeof a.titlePreview === 'string' && a.titlePreview.trim()
-      )?.titlePreview
+      const titlePreview = firstTitlePreview(attachments)
 
       // Freeze `@terminal:` chips into transport text before send. Queue drains
       // already carry frozen transport (tokens stripped at enqueue) — never
@@ -417,9 +430,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // Refs are recomputed after sync (file.attach rewrites @file: refs to
       // workspace-relative paths the remote gateway can resolve). Seed the
       // optimistic message with the pre-sync refs, then rewrite once synced.
-      // Images use their bounded base64 thumbnail so the optimistic bubble
-      // renders inline without embedding the full source — see optimisticAttachmentRef.
-      let attachmentRefs = attachments.map(optimisticAttachmentRef).filter((r): r is string => Boolean(r))
+      // Images paint a bounded preview and record their resend source (sentAttachmentRefs).
+      let attachmentRefs = sentAttachmentRefs(attachments)
 
       const buildContextText = (atts: ComposerAttachment[]): string => {
         // atts may be the post-sync array, which can reintroduce holes; filter
@@ -434,7 +446,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // Terminal fences live inside visibleText (frozen above / at enqueue).
         return (
           [contextRefs, visibleText].filter(Boolean).join('\n\n') ||
-          (present.some(a => a.kind === 'image') ? 'What do you see in this image?' : '')
+          (present.some(a => a.kind === 'audio' || a.kind === 'video')
+            ? "What's in this attachment?"
+            : present.some(a => a.kind === 'image')
+              ? 'What do you see in this image?'
+              : '')
         )
       }
 
@@ -726,7 +742,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         role: 'user',
         parts: [textPart(bubbleText || (attachmentRefs.length ? '' : attachments.map(a => a.label).join(', ')))],
         timestamp: submittedAt,
-        attachmentRefs
+        attachmentRefs,
+        // Said aloud as an aside's follow-up: the row the backend stores carries the same flag.
+        ...(options?.voiceAside && { voiceAside: true as const })
       })
 
       const releaseBusy = () => {
@@ -752,6 +770,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // The busy flag below lands before the turn's first event: name its
         // backend now, or the sidebar reads this turn as another gateway's.
         recordSessionSubmitScope(sid, destination.source)
+        noteDesktopChatSession(sid)
 
         if (targetStoredSessionId && targetStoredSessionId !== sid) {
           touchSessionActivity(targetStoredSessionId, activity)
@@ -1199,10 +1218,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           return abortForSessionSwitch(liveSessionId)
         }
 
-        // Rewrite the optimistic message + prompt text with the synced refs so
-        // the gateway receives @file: paths that resolve in its workspace.
-        // Images keep their inline bounded thumbnail — see optimisticAttachmentRef.
-        attachmentRefs = syncedAttachments.map(optimisticAttachmentRef).filter((r): r is string => Boolean(r))
+        // Rewrite the optimistic message + prompt text with the synced refs (@file: paths that resolve
+        // in the gateway's workspace; an image's resend source becomes its staged copy).
+        attachmentRefs = sentAttachmentRefs(syncedAttachments, true)
         rewriteOptimistic(liveSessionId, syncedAttachments)
         const text = retained?.text ?? buildContextText(syncedAttachments)
 
@@ -1216,13 +1234,14 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         })
 
         const imageAttachments = syncedAttachments
-          .filter(attachment => attachment.kind === 'image' && attachment.mime)
+          .filter(attachment => (attachment.kind === 'image' || isMediaAttachmentKind(attachment.kind)) && attachment.mime)
           .map(attachment => ({ path: attachment.path!, mime: attachment.mime! }))
 
         const submitParams = (targetId: string) => ({
           session_id: targetId,
           text,
           submission_id: submissionId,
+          ...agentOnlyTextParam(text, options),
           ...(imageAttachments.length && { attachments: imageAttachments }),
           ...(interrupted && { interrupted }),
           // Off-screen widget intent: the gateway types the persisted user
@@ -1237,6 +1256,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           ...(options?.surface && { surface: options.surface }),
           ...(options?.surface && options.voiceContext && { voice_context: options.voiceContext }),
           ...(options?.voiceTurn && { voice_turn: true }),
+          ...(options?.voiceAside && { voice_aside: options.voiceAside }),
           // A queue drain is a "run after" message, never a live-turn
           // correction. The flag tells the gateway's busy path to hold it for
           // the next turn untouched — without it, losing the settle race
@@ -1292,7 +1312,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                 const params: Record<string, unknown> = { ...prepared.params, session_id: liveId }
 
                 try {
-                  return await requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                  return await submitWithAgentNoteFallback(params, sent =>
+                    requestGateway<SubmitReceipt>('prompt.submit', sent, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                  )
                 } catch (error) {
                   // A retry whose payload no longer matches its admitted original (an attachment send
                   // offered back as text) is that original: settled as the dedupe it is, no new turn.
@@ -1316,10 +1338,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                   let result: SubmitReceipt
 
                   try {
-                    result = await requestGateway<SubmitReceipt>(
-                      'prompt.submit',
-                      legacyParams,
-                      PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
+                    result = await submitWithAgentNoteFallback(legacyParams, sent =>
+                      requestGateway<SubmitReceipt>('prompt.submit', sent, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
                     )
                   } catch (legacyError) {
                     // "session not found" is refused before admission: nothing ran under this identityless
@@ -1467,8 +1487,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
           acceptedRuntimeSessionId = receiptSessionId
           acceptedByServer = true
-          const sentFrom = $sessionTiles.get().find(tile => tile.runtimeId === receiptSessionId)
-          noteSentMessage(sentFrom?.workspaceMode ?? 'sessions')
+          noteAcceptedPromptSubmit(receiptSessionId)
         } catch (firstErr) {
           if (firstErr instanceof SessionRecoveryAborted) {
             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })
