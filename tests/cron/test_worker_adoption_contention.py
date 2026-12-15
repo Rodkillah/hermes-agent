@@ -16,7 +16,7 @@ def test_worker_retries_real_busy_before_ack_and_runs_once(tmp_path, monkeypatch
     assert executions.mark_execution_handoff_pending(record["id"])
     real_connect = executions._connect
 
-    def immediate_connection():
+    def immediate_connection(**_kwargs):  # Iron Rod: _connect takes busy_timeout_ms (5157f497fc)
         conn = real_connect()
         conn.execute("PRAGMA busy_timeout=0")
         return conn
