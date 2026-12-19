@@ -535,10 +535,16 @@ async def upload_task_attachment(
     """Store an upload under ``attachments_root(board)/<task_id>/`` (sanitised,
     collision-resolved name; ``_safe_attachment_name`` ValueError → 400) and record it."""
     with _board_conn(board) as (board, conn), _value_error_400():
-        _require_task(conn, task_id)
+        task = _require_task(conn, task_id)
         safe_name = _safe_attachment_name(file.filename or "")
-        dest_dir = kanban_db.task_attachments_dir(task_id, board=board)
+        # The configured root may be a link, but the task directory must be a direct child.
+        root = kanban_db.attachments_root(board=board).resolve()
+        dest_dir = root / task.id
+        if task.id in {"", ".", ".."} or dest_dir.name != task.id or dest_dir.is_symlink():
+            raise ValueError("invalid task attachment directory")
         dest_dir.mkdir(parents=True, exist_ok=True)
+        if dest_dir.resolve() != dest_dir:
+            raise ValueError("invalid task attachment directory")
         dest_path = _collision_free_path(dest_dir, safe_name)  # foo.pdf → foo (1).pdf …
         total = 0  # stream in chunks with a hard size cap so one upload can't fill the disk
         try:
@@ -1397,41 +1403,19 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 
 
 @router.post("/dispatch")
-def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
-    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick.
+def dispatch(dry_run: bool = Query(False), max_n: Optional[int] = Query(None, alias="max"),
+             board: Optional[str] = Query(None)):
+    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick. Desktop fires it after
+    every board edit, so it honours the configured caps; ``?max=`` replaces ``kanban.max_spawn`` only.
 
-    Iron Rod 2026-09-12: the nudge used to pass ``max_spawn`` alone. In
-    ``_dispatch_once_locked`` a ``None`` cap means UNCAPPED, so one click on
-    "Nudge dispatcher" bypassed ``kanban.max_in_progress`` and
-    ``kanban.max_in_progress_per_profile`` entirely. On 2026-09-11 at 23:41:35
-    a single nudge spawned 6 workers at once (max=8 minus 2 already running),
-    put 3 'architect' cards in parallel against a per-profile cap of 1 and
-    saturated the host (load 22, 3 GB of swap). The nudge now resolves the same
-    caps as ``hermes_cli.kanban_ops._cmd_dispatch`` and the gateway watcher.
-    ``default_assignee`` is deliberately NOT forwarded: unassigned cards must
-    stay inert on a nudge, as they do on a tick (Iron Rod doctrine).
+    Iron Rod: ``default_assignee`` is deliberately NOT forwarded. Unassigned cards must stay inert
+    on a nudge, as they do on a tick (Iron Rod doctrine, 2026-09-12 incident: one nudge spawned 6
+    workers past the caps; the caps part is now upstream's ``resolve_dispatch_caps``).
     """
-    try:
-        from hermes_cli.config import load_config
-        _cfg = load_config()
-        _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
-        max_in_progress = kbd.resolve_max_in_progress(
-            kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
-        )
-        max_in_progress_per_profile = kbd._positive_int(
-            _kanban_cfg.get("max_in_progress_per_profile"), None
-        )
-    except Exception:
-        max_in_progress = max_in_progress_per_profile = None
+    caps = kbd.resolve_dispatch_caps(max_n)
+    caps.pop("default_assignee", None)
     with _board_conn(board) as (board, conn):
-        result = kbd.dispatch_once(
-            conn,
-            dry_run=dry_run,
-            max_spawn=max_n,
-            max_in_progress=max_in_progress,
-            max_in_progress_per_profile=max_in_progress_per_profile,
-            board=board,
-        )
+        result = kbd.dispatch_once(conn, dry_run=dry_run, board=board, **caps)
         try:
             return asdict(result)  # DispatchResult is a dataclass
         except TypeError:
