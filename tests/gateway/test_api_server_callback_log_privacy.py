@@ -11,7 +11,7 @@ from aiohttp import web
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms import api_server
 from gateway.platforms.shared_ingress import bind_listener
-from plugins.platforms.bluebubbles.adapter import BlueBubblesAdapter
+from plugins.platforms.bluebubbles.adapter import BlueBubblesAdapter, _webhook_token_for
 
 
 @pytest.mark.asyncio
@@ -29,6 +29,8 @@ async def test_shared_bluebubbles_callback_does_not_log_its_query_secret(
         lambda multiplex: [("default", root), ("worker", profile_home)],
     )
     secret = "synthetic-callback-password-928347"
+    # Since v1.0.5 the registered callback carries a token derived from the password, not the password.
+    token = _webhook_token_for(secret)
     callback = BlueBubblesAdapter(PlatformConfig(enabled=True, extra={
         "server_url": "http://127.0.0.1:1", "password": secret,
     }))
@@ -62,10 +64,11 @@ async def test_shared_bluebubbles_callback_does_not_log_its_query_secret(
         async with aiohttp.ClientSession() as client:
             async with client.post(
                 f"http://127.0.0.1:{port}/p/worker{callback.webhook_path}",
-                params={"password": secret}, json={"type": "synthetic-non-message-event"},
+                params={"password": token}, json={"type": "synthetic-non-message-event"},
             ) as response:
                 assert response.status == 200
                 await response.read()
     finally:
         await listener.disconnect()
     assert secret not in caplog.text
+    assert token not in caplog.text

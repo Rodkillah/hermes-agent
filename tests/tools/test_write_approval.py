@@ -80,9 +80,9 @@ def test_skill_rework_gets_immutable_id_and_reject_is_archived(hermes_home):
 def test_preexisting_skill_duplicates_collapse_to_newest_id(hermes_home):
     from approval import write_approval as wa
 
-    pending = wa._pending_path("skills", "").parent
+    pending = wa._pending_dir("skills")
     pending.mkdir(parents=True)
-    for pending_id, created, content in (("older", 1, "v1"), ("newer", 2, "v2")):
+    for pending_id, created, content in (("0000000a", 1, "v1"), ("0000000b", 2, "v2")):
         record = {
             "id": pending_id, "subsystem": "skills", "action": "edit",
             "summary": content, "origin": "background_review", "created_at": created,
@@ -93,13 +93,13 @@ def test_preexisting_skill_duplicates_collapse_to_newest_id(hermes_home):
     staged = wa.stage_write("skills", {"action": "edit", "name": "demo", "content": "v3"},
                             summary="final", origin="foreground")
 
-    assert staged["id"] not in {"older", "newer"}
+    assert staged["id"] not in {"0000000a", "0000000b"}
     assert staged["revision"] == 2
     assert [record["id"] for record in wa.list_pending("skills")] == [staged["id"]]
-    superseded = wa.get_hermes_home() / "pending" / "superseded" / "skills" / "older.json"
+    superseded = wa.get_hermes_home() / "pending" / "superseded" / "skills" / "0000000a.json"
     archived = json.loads(superseded.read_text(encoding="utf-8"))
     assert archived["superseded_by"] == staged["id"]
-    newer_archive = wa.get_hermes_home() / "pending" / "superseded" / "skills" / "newer.json"
+    newer_archive = wa.get_hermes_home() / "pending" / "superseded" / "skills" / "0000000b.json"
     assert json.loads(newer_archive.read_text(encoding="utf-8"))["superseded_by"] == staged["id"]
 
 
@@ -129,7 +129,7 @@ def test_stage_write_reports_persistence_failure_without_fake_pending_id(hermes_
 
     real_write = wa.atomic_json_write
     def fail_active(path, data):
-        if path.parent == wa._pending_path("skills", "").parent:
+        if path.parent == wa._pending_dir("skills"):
             raise OSError("disk unavailable")
         return real_write(path, data)
     monkeypatch.setattr(wa, "atomic_json_write", fail_active)
@@ -150,7 +150,7 @@ def test_supersession_is_recoverable_on_both_sides_of_publication(hermes_home, m
     real_write = wa.atomic_json_write
 
     def fail_successor_publication(path, data):
-        if path.parent == wa._pending_path("skills", "").parent and data.get("id") != first["id"]:
+        if path.parent == wa._pending_dir("skills") and data.get("id") != first["id"]:
             raise OSError("injected publication failure")
         return real_write(path, data)
 
